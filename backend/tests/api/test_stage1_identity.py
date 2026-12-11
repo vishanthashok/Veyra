@@ -266,7 +266,9 @@ def test_mfa_totp_enrollment_challenge_recovery_and_enforcement(client, user_fac
     # 1. Owner enrolls in MFA. A second pre-enrollment password-only session must be revoked on verify.
     with TestClient(app) as c_old_pw_session:
         assert (
-            c_old_pw_session.post("/api/v1/auth/login", json={"email": client.creds[0], "password": client.creds[1]}).status_code
+            c_old_pw_session.post(
+                "/api/v1/auth/login", json={"email": client.creds[0], "password": client.creds[1]}
+            ).status_code
             == 200
         )
         setup = client.post("/api/v1/auth/mfa/setup").json()

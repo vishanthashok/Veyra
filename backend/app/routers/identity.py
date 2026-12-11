@@ -145,15 +145,17 @@ def auth_providers() -> dict[str, bool]:
 
 @router.post("/auth/mfa/challenge", response_model=MeOut)
 def mfa_challenge(body: MfaChallengeIn, request: Request, response: Response, db: Session = Depends(get_session)):
-    ip = rl.client_ip(request)
-    if (ip_wait := rl.failed_logins_by_ip.retry_after(ip)) > 0:
-        raise HTTPException(429, "Too many failed sign-in attempts. Try again later.", headers={"Retry-After": str(ip_wait)})
+    ip = request.client.host if request.client else "unknown"
+    if (ip_wait := rl.failed_logins_by_ip.blocked(ip)) > 0:
+        raise HTTPException(
+            429, "Too many failed sign-in attempts. Try again later.", headers={"Retry-After": str(ip_wait)}
+        )
     uid, sv = load_mfa_challenge_token(body.mfa_token)
     user = db.scalar(select(M.User).where(M.User.id == uid).with_for_update())
     if user is None or not user.is_active or user.session_version != sv or not user.mfa_enabled:
         raise HTTPException(401, "MFA challenge expired. Sign in again.")
     now = datetime.now(UTC)
-    if (email_wait := rl.failed_logins_by_email.retry_after(user.email)) > 0:
+    if (email_wait := rl.failed_logins_by_email.blocked(user.email)) > 0:
         raise HTTPException(
             429,
             "Too many failed sign-in attempts. Try again later.",
@@ -520,9 +522,7 @@ def create_invitation(
         raise HTTPException(422, "Enter a valid email address.")
     if body.role == "owner" and actor.role != "owner":
         raise HTTPException(403, "Only an organization owner can invite another owner.")
-    existing_in_org = db.scalar(
-        select(M.User).where(M.User.email == email, M.User.organization_id == actor.org_id)
-    )
+    existing_in_org = db.scalar(select(M.User).where(M.User.email == email, M.User.organization_id == actor.org_id))
     if existing_in_org is not None:
         raise HTTPException(409, "A user with this email already exists in this organization.")
     # Do not disclose whether this email belongs to a different organization.

@@ -78,7 +78,7 @@ test("new property from import to reviewed audit", async ({ page }) => {
   await rd.getByLabel("Rule reference").fill("LR-101");
   await rd.getByLabel("Denominator sq ft").fill("10000");
   await rd.getByRole("button", { name: "Save draft" }).click();
-  await expect(page.getByText("LR-101")).toBeVisible();
+  await expect(page.getByText("LR-101", { exact: true })).toBeVisible();
   await signIn(page);
   await page.goto(`${base}/rules`);
   await page.getByRole("button", { name: "Review and approve" }).click();

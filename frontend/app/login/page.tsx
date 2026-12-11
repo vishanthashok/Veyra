@@ -69,10 +69,26 @@ function LoginForm() {
           Verify and sign in
         </Button>
         <div className="flex items-center justify-between text-xs text-muted">
-          <button type="button" className="underline" onClick={() => { setUseRecovery(!useRecovery); setMfaCode(""); setError(null); }}>
+          <button
+            type="button"
+            className="underline"
+            onClick={() => {
+              setUseRecovery(!useRecovery);
+              setMfaCode("");
+              setError(null);
+            }}
+          >
             {useRecovery ? "Use authenticator code" : "Use a recovery code"}
           </button>
-          <button type="button" className="underline" onClick={() => { setMfaToken(null); setMfaCode(""); setError(null); }}>
+          <button
+            type="button"
+            className="underline"
+            onClick={() => {
+              setMfaToken(null);
+              setMfaCode("");
+              setError(null);
+            }}
+          >
             Back to sign in
           </button>
         </div>
