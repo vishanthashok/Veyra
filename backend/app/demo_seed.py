@@ -63,7 +63,9 @@ def ensure_org_preparer(owner_email: str, password: str) -> str:
         owner = db.scalar(select(User).where(User.email == owner_email))
         if owner is None:
             raise RuntimeError(f"Owner {owner_email} not found")
-        prep_email = DEMO_PREPARER_EMAIL if owner_email == DEMO_EMAIL else f"preparer+{owner.organization_id.hex[:8]}@test.local"
+        prep_email = (
+            DEMO_PREPARER_EMAIL if owner_email == DEMO_EMAIL else f"preparer+{owner.organization_id.hex[:8]}@test.local"
+        )
         prep = db.scalar(select(User).where(User.email == prep_email))
         if prep is None:
             prep = User(

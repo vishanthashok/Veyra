@@ -41,12 +41,12 @@ from ..config import settings
 from ..core import ratelimit as rl
 from ..db import get_session
 from ..schemas import (
-    ApiKeyCreateIn,
     ApiKeyCreatedOut,
+    ApiKeyCreateIn,
     ApiKeyOut,
     InvitationAcceptIn,
-    InvitationCreateIn,
     InvitationCreatedOut,
+    InvitationCreateIn,
     InvitationOut,
     MeOut,
     MfaChallengeIn,
@@ -362,9 +362,7 @@ def revoke_session(sid: uuid.UUID, actor: Actor = Depends(current_actor), db: Se
 
 @router.post("/auth/sessions/revoke-all", status_code=204)
 @router.delete("/auth/sessions", status_code=204)
-def revoke_all_sessions(
-    response: Response, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
-):
+def revoke_all_sessions(response: Response, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
     uid = _require_human(actor)
     user = db.get(M.User, uid)
     assert user is not None
@@ -479,6 +477,16 @@ def create_invitation(
 
     raw_token = secrets.token_urlsafe(32)
     now = datetime.now(UTC)
+    db.execute(
+        update(M.UserInvitation)
+        .where(
+            M.UserInvitation.organization_id == actor.org_id,
+            M.UserInvitation.email == email,
+            M.UserInvitation.accepted_at.is_(None),
+            M.UserInvitation.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
     inv = M.UserInvitation(
         organization_id=actor.org_id,
         email=email,
@@ -680,13 +688,9 @@ def _api_key_out(k: M.ApiKey) -> ApiKeyOut:
 
 
 @router.post("/api-keys", response_model=ApiKeyCreatedOut, status_code=201)
-def create_api_key(
-    body: ApiKeyCreateIn, actor: Actor = Depends(require_admin), db: Session = Depends(get_session)
-):
+def create_api_key(body: ApiKeyCreateIn, actor: Actor = Depends(require_admin), db: Session = Depends(get_session)):
     raw, prefix, digest = generate_api_key()
-    expires_at = (
-        datetime.now(UTC) + timedelta(days=body.expires_in_days) if body.expires_in_days is not None else None
-    )
+    expires_at = datetime.now(UTC) + timedelta(days=body.expires_in_days) if body.expires_in_days is not None else None
     scopes = sorted(set(body.scopes))
     row = M.ApiKey(
         organization_id=actor.org_id,
@@ -700,7 +704,13 @@ def create_api_key(
     )
     db.add(row)
     db.flush()
-    log(db, actor, "api_key_create", row, after={"name": row.name, "key_prefix": prefix, "role": row.role, "scopes": scopes})
+    log(
+        db,
+        actor,
+        "api_key_create",
+        row,
+        after={"name": row.name, "key_prefix": prefix, "role": row.role, "scopes": scopes},
+    )
     db.commit()
     return ApiKeyCreatedOut(**_api_key_out(row).model_dump(), key=raw)
 

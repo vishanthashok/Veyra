@@ -1,6 +1,6 @@
 import path from "node:path";
 import { type Locator, type Page, expect, test } from "@playwright/test";
-import { signIn } from "./helpers";
+import { signIn, signInAsPreparer } from "./helpers";
 
 const EX = path.resolve(__dirname, "../../demo/workflows");
 
@@ -109,7 +109,8 @@ test("create a workflow, add steps, run it, review, download, rerun with a new f
 });
 
 test("approval gate pauses the pre-close template until a reviewer approves", async ({ page }) => {
-  await signIn(page);
+  // Preparer creates and runs the workflow; a separate reviewer signs in to approve the gate (four-eyes).
+  await signInAsPreparer(page);
   await page.goto("/workflows?tab=templates");
   await page.getByRole("button", { name: "Use template CAM pre-close readiness" }).click();
   await page.getByLabel("Name").fill(`Pre-close ${Date.now()}`);
@@ -122,6 +123,9 @@ test("approval gate pauses the pre-close template until a reviewer approves", as
   await expect(page.locator("section[aria-label='Run output']").getByText("Awaiting approval").first()).toBeVisible({ timeout: 20_000 });
   await page.getByRole("link", { name: /Last run/ }).click();
   await waitForRunEnd(page);
+  const runUrl = page.url();
+  await signIn(page);
+  await page.goto(runUrl);
   const banner = page.getByRole("region", { name: "Approval required" });
   await expect(banner).toContainText("Reviewer sign-off");
   await expect(page.getByText("Files appear when the output steps finish.")).toBeVisible();

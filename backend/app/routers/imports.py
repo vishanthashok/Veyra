@@ -130,7 +130,9 @@ async def upload(
 
 
 @router.post("/imports/{bid}/validate", response_model=CommitOut)
-def validate(bid: uuid.UUID, body: CommitIn, actor: Actor = Depends(require_importer), db: Session = Depends(get_session)):
+def validate(
+    bid: uuid.UUID, body: CommitIn, actor: Actor = Depends(require_importer), db: Session = Depends(get_session)
+):
     """Dry run: the exact accept/reject result a commit would produce. Writes nothing."""
     batch = get_owned(db, M.ImportBatch, bid, actor)
     result = _plan(db, actor, batch, body)

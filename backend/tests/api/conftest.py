@@ -38,7 +38,9 @@ def user_factory():
 
     def make(role: str = "owner", org_id=None, name: str = "Test User"):
         email = f"user-{uuid.uuid4().hex[:8]}@test.local"
-        ensure_demo_user(email=email, password="pw-test-123", org_name=f"Org {email}", role=role, org_id=org_id, name=name)
+        ensure_demo_user(
+            email=email, password="pw-test-123", org_name=f"Org {email}", role=role, org_id=org_id, name=name
+        )
         return email, "pw-test-123"
 
     return make

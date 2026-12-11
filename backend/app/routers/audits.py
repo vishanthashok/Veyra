@@ -205,7 +205,10 @@ def list_exceptions(
 
 @router.patch("/exceptions/{eid}")
 def patch_exception(
-    eid: uuid.UUID, body: ExceptionPatch, actor: Actor = Depends(require_audit_runner), db: Session = Depends(get_session)
+    eid: uuid.UUID,
+    body: ExceptionPatch,
+    actor: Actor = Depends(require_audit_runner),
+    db: Session = Depends(get_session),
 ):
     e = get_owned(db, M.AuditExceptionRow, eid, actor)
     if body.status in ("accepted", "resolved", "reopened"):
@@ -249,7 +252,10 @@ def patch_exception(
 
 @router.put("/exceptions/{eid}/assignee")
 def assign_exception(
-    eid: uuid.UUID, body: ExceptionAssign, actor: Actor = Depends(require_audit_runner), db: Session = Depends(get_session)
+    eid: uuid.UUID,
+    body: ExceptionAssign,
+    actor: Actor = Depends(require_audit_runner),
+    db: Session = Depends(get_session),
 ):
     e = get_owned(db, M.AuditExceptionRow, eid, actor)
     if body.user_id is not None:

@@ -367,7 +367,10 @@ def get_workflow(
 
 @router.put("/workflows/{wid}")
 def update_workflow(
-    wid: uuid.UUID, body: WorkflowUpdate, db: Session = Depends(get_session), actor: Actor = Depends(require_workflow_editor)
+    wid: uuid.UUID,
+    body: WorkflowUpdate,
+    db: Session = Depends(get_session),
+    actor: Actor = Depends(require_workflow_editor),
 ) -> dict[str, Any]:
     wf = get_owned(db, M.Workflow, wid, actor)
     before = {"name": wf.name, "status": wf.status, "version": str(wf.current_version_id)}
@@ -550,9 +553,7 @@ def list_runs(
 
 
 @router.get("/workflow-runs/{rid}")
-def get_run(
-    rid: uuid.UUID, db: Session = Depends(get_session), actor: Actor = Depends(require_read)
-) -> dict[str, Any]:
+def get_run(rid: uuid.UUID, db: Session = Depends(get_session), actor: Actor = Depends(require_read)) -> dict[str, Any]:
     run = get_owned(db, M.WorkflowRun, rid, actor)
     db.refresh(run)
     wf = db.get(M.Workflow, run.workflow_id)
