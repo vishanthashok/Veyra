@@ -51,8 +51,7 @@ def _job_out(job: M.BackgroundJob) -> dict[str, Any]:
                 storage_key=str(res["storage_key"]),
                 filename=str(res.get("filename") or "report.xlsx"),
                 content_type=str(
-                    res.get("content_type")
-                    or "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    res.get("content_type") or "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 ),
                 expected_sha256=str(res["sha256"]),
             )

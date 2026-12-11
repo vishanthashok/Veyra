@@ -443,11 +443,7 @@ async def upload_file(
         preview = read_spreadsheet(name, content).preview(20)
     except NodeError as e:
         raise HTTPException(422, str(e)) from e
-    ctype = (
-        "text/csv"
-        if fmt == "csv"
-        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    )
+    ctype = "text/csv" if fmt == "csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     digest, skey = storage.store_blob(actor.org_id, content, content_type=ctype)
     sf = M.SourceFile(
         organization_id=actor.org_id,
@@ -483,7 +479,9 @@ def preview_file(
 ) -> dict[str, Any]:
     sf = get_owned(db, M.SourceFile, fid, actor)
     try:
-        return read_spreadsheet(sf.filename, storage.read_source_file(sf), sheet=sheet, header_row=header_row).preview(20)
+        return read_spreadsheet(sf.filename, storage.read_source_file(sf), sheet=sheet, header_row=header_row).preview(
+            20
+        )
     except NodeError as e:
         raise HTTPException(422, str(e)) from e
 

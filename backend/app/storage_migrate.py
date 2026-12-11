@@ -42,7 +42,9 @@ def _migrate_table(
             assert data is not None
             digest = compute_sha256(data)
             if row.sha256 and digest != row.sha256.lower():
-                raise RuntimeError(f"SHA-256 mismatch on {model.__tablename__} {row.id}: db={row.sha256} actual={digest}")
+                raise RuntimeError(
+                    f"SHA-256 mismatch on {model.__tablename__} {row.id}: db={row.sha256} actual={digest}"
+                )
             key = object_key(row.organization_id, digest)
             store.put_bytes(key, data, content_type=row.content_type or "application/octet-stream")
             if verify:
@@ -66,9 +68,7 @@ def migrate_legacy_blobs(
     clear_db_bytes: bool = True,
 ) -> dict[str, int]:
     """Migrate all legacy DB-stored SourceFile and WorkflowArtifact rows in batches."""
-    sf_count = _migrate_table(
-        db, M.SourceFile, batch_size=batch_size, verify=verify, clear_db_bytes=clear_db_bytes
-    )
+    sf_count = _migrate_table(db, M.SourceFile, batch_size=batch_size, verify=verify, clear_db_bytes=clear_db_bytes)
     art_count = _migrate_table(
         db, M.WorkflowArtifact, batch_size=batch_size, verify=verify, clear_db_bytes=clear_db_bytes
     )

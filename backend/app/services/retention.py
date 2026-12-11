@@ -101,10 +101,10 @@ def purge_expired_objects(
                 db.add(
                     M.AuditLog(
                         organization_id=org.id,
-                        user_id=actor_user_id,
+                        actor_id=actor_user_id,
                         action="retention_purge",
                         entity_type=model.__tablename__,
-                        entity_id=row.id,
+                        entity_id=str(row.id),
                         after={
                             "sha256": row.sha256,
                             "storage_key": key,

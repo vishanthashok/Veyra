@@ -216,7 +216,7 @@ class ExpenseCategory(OrgOwned, Base):
 
 
 class SourceFile(OrgOwned, Base):
-    """Original uploaded bytes. Immutable. Stored in object storage (content column kept nullable for legacy backfill)."""
+    """Original uploaded bytes. Immutable. Stored in object storage (content kept nullable for legacy backfill)."""
 
     __tablename__ = "source_files"
     filename: Mapped[str] = mapped_column(String(300))

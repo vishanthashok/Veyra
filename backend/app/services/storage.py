@@ -195,7 +195,9 @@ class S3ObjectStore:
         force_path_style: bool = False,
     ):
         if not bucket or not access_key_id or not secret_access_key:
-            raise StorageError("S3 storage requires VEYRA_S3_BUCKET, VEYRA_S3_ACCESS_KEY_ID, VEYRA_S3_SECRET_ACCESS_KEY")
+            raise StorageError(
+                "S3 storage requires VEYRA_S3_BUCKET, VEYRA_S3_ACCESS_KEY_ID, VEYRA_S3_SECRET_ACCESS_KEY"
+            )
         self.bucket = bucket
         self.region = region or "us-east-1"
         self.access_key_id = access_key_id
