@@ -15,34 +15,40 @@ from . import storage
 logger = logging.getLogger("veyra.retention")
 
 
-def _key_still_referenced(db: Session, org_id: uuid.UUID, storage_key: str) -> bool:
-    sf_refs = (
-        db.scalar(
-            select(func.count())
-            .select_from(M.SourceFile)
-            .where(
-                M.SourceFile.organization_id == org_id,
-                M.SourceFile.storage_key == storage_key,
-                M.SourceFile.purged_at.is_(None),
-            )
+def _key_still_referenced(
+    db: Session,
+    org_id: uuid.UUID,
+    storage_key: str,
+    *,
+    exclude_model: type[M.SourceFile] | type[M.WorkflowArtifact] | None = None,
+    exclude_id: uuid.UUID | None = None,
+) -> bool:
+    sf_stmt = (
+        select(func.count())
+        .select_from(M.SourceFile)
+        .where(
+            M.SourceFile.organization_id == org_id,
+            M.SourceFile.storage_key == storage_key,
+            M.SourceFile.purged_at.is_(None),
         )
-        or 0
     )
-    if sf_refs > 0:
+    if exclude_model is M.SourceFile and exclude_id is not None:
+        sf_stmt = sf_stmt.where(M.SourceFile.id != exclude_id)
+    if (db.scalar(sf_stmt) or 0) > 0:
         return True
-    art_refs = (
-        db.scalar(
-            select(func.count())
-            .select_from(M.WorkflowArtifact)
-            .where(
-                M.WorkflowArtifact.organization_id == org_id,
-                M.WorkflowArtifact.storage_key == storage_key,
-                M.WorkflowArtifact.purged_at.is_(None),
-            )
+
+    art_stmt = (
+        select(func.count())
+        .select_from(M.WorkflowArtifact)
+        .where(
+            M.WorkflowArtifact.organization_id == org_id,
+            M.WorkflowArtifact.storage_key == storage_key,
+            M.WorkflowArtifact.purged_at.is_(None),
         )
-        or 0
     )
-    return art_refs > 0
+    if exclude_model is M.WorkflowArtifact and exclude_id is not None:
+        art_stmt = art_stmt.where(M.WorkflowArtifact.id != exclude_id)
+    return (db.scalar(art_stmt) or 0) > 0
 
 
 def purge_expired_objects(
@@ -54,8 +60,9 @@ def purge_expired_objects(
 ) -> dict[str, int]:
     """Purge expired SourceFile and WorkflowArtifact objects for organizations with retention_days set.
 
-    Deletes unreferenced blobs from ObjectStore, nulls DB content, marks purged_at,
-    and writes an audit_log entry for every purged object.
+    Serializes each key via Postgres transaction-scoped advisory locks against concurrent uploads,
+    leaves purged_at unset when object deletion fails so the next sweep retries, and writes an
+    audit_log entry for every purged object.
     """
     ts = now or datetime.now(UTC)
     stmt = select(M.Organization).where(M.Organization.retention_days.is_not(None))
@@ -84,17 +91,20 @@ def purge_expired_objects(
             )
             for row in expired:
                 key = row.storage_key
+                deleted_from_store = False
+                if key:
+                    storage.lock_storage_key(db, key)
+                    if not _key_still_referenced(db, org.id, key, exclude_model=model, exclude_id=row.id):
+                        try:
+                            deleted_from_store = store.delete(key)
+                        except Exception:
+                            # Do NOT mark purged_at; leave the row eligible for retry on the next sweep.
+                            logger.exception("retention_delete_failed", extra={"org_id": str(org.id), "key": key})
+                            db.rollback()
+                            continue
+
                 row.purged_at = ts
                 row.content = None
-                db.flush()
-
-                deleted_from_store = False
-                if key and not _key_still_referenced(db, org.id, key):
-                    try:
-                        deleted_from_store = store.delete(key)
-                    except Exception:
-                        logger.exception("retention_delete_failed", extra={"org_id": str(org.id), "key": key})
-                        deleted_from_store = False
                 if deleted_from_store:
                     totals["objects_deleted"] += 1
 
@@ -113,7 +123,7 @@ def purge_expired_objects(
                         },
                     )
                 )
+                db.commit()
                 totals[counter_key] += 1
-        db.commit()
 
     return totals

@@ -27,6 +27,9 @@ import httpx
 from fastapi import HTTPException
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
 from .. import models as M
 from ..config import settings
 
@@ -397,10 +400,27 @@ def get_store() -> ObjectStore:
     return LocalObjectStore(root)
 
 
-def store_blob(org_id: uuid.UUID, data: bytes, content_type: str = "application/octet-stream") -> tuple[str, str]:
+def lock_storage_key(db: Session, key: str) -> None:
+    """Acquire a Postgres transaction-scoped advisory lock on a content-addressed storage key.
+
+    Serializes concurrent uploads and retention purges that target the same SHA-256 blob.
+    """
+    lock_id = int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:8], "big", signed=True)
+    db.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
+
+
+def store_blob(
+    org_id: uuid.UUID,
+    data: bytes,
+    content_type: str = "application/octet-stream",
+    *,
+    db: Session | None = None,
+) -> tuple[str, str]:
     """Compute SHA-256, upload bytes to object storage, and return (sha256, storage_key)."""
     digest = compute_sha256(data)
     key = object_key(org_id, digest)
+    if db is not None:
+        lock_storage_key(db, key)
     get_store().put_bytes(key, data, content_type=content_type)
     return digest, key
 

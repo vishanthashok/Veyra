@@ -97,7 +97,10 @@ async def upload(
         raise HTTPException(422, "Could not read the file. Check that it is a valid CSV or XLSX.") from e
 
     digest, skey = storage.store_blob(
-        actor.org_id, content, content_type=file.content_type or "application/octet-stream"
+        actor.org_id,
+        content,
+        content_type=file.content_type or "application/octet-stream",
+        db=db,
     )
     warnings = []
     prior = _committed_duplicate(db, actor, pid, kind, digest)

@@ -285,7 +285,7 @@ def _execute(db: Session, run: M.WorkflowRun) -> None:
         for port, t in result.outputs.items():
             cache[(key, port)] = t
             data = t.to_json_bytes()
-            digest, skey = storage.store_blob(run.organization_id, data, content_type="application/json+gzip")
+            digest, skey = storage.store_blob(run.organization_id, data, content_type="application/json+gzip", db=db)
             db.add(
                 M.WorkflowArtifact(
                     organization_id=run.organization_id,
@@ -301,7 +301,7 @@ def _execute(db: Session, run: M.WorkflowRun) -> None:
                 )
             )
         for a in result.artifacts:
-            digest, skey = storage.store_blob(run.organization_id, a.content, content_type=a.content_type)
+            digest, skey = storage.store_blob(run.organization_id, a.content, content_type=a.content_type, db=db)
             db.add(
                 M.WorkflowArtifact(
                     organization_id=run.organization_id,

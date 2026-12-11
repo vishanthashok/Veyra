@@ -444,7 +444,7 @@ async def upload_file(
     except NodeError as e:
         raise HTTPException(422, str(e)) from e
     ctype = "text/csv" if fmt == "csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    digest, skey = storage.store_blob(actor.org_id, content, content_type=ctype)
+    digest, skey = storage.store_blob(actor.org_id, content, content_type=ctype, db=db)
     sf = M.SourceFile(
         organization_id=actor.org_id,
         filename=name,
