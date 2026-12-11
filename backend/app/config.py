@@ -65,7 +65,11 @@ class Settings(BaseSettings):
     def run_jobs_inline(self) -> bool:
         if self.worker_inline is not None:
             return self.worker_inline
-        return self.env != "production"
+        # Separate web/worker dynos require shared object storage (S3-compatible).
+        # Fall back to inline execution in production if local disk storage is still active.
+        if self.env != "production":
+            return True
+        return self.storage_backend.lower() != "s3" and not self.s3_bucket
 
     @property
     def mfa_enforced_for_admins(self) -> bool:
