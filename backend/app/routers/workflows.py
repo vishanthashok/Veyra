@@ -489,15 +489,14 @@ def preview_file(
 # ----------------------------------------------------------------------------------------- runs
 
 
-def _start(
+def _enqueue_run(
     db: Session,
-    background: BackgroundTasks,
     run: M.WorkflowRun,
     actor: Actor,
     reason: str = "start",
-) -> None:
-    """Enqueue the WorkflowRun onto the Postgres job queue; run inline only when worker_inline=True."""
-    job, created = job_svc.enqueue_job(
+) -> tuple[M.BackgroundJob, bool]:
+    """Enqueue the WorkflowRun onto the Postgres job queue inside the caller's transaction."""
+    return job_svc.enqueue_job(
         db,
         org_id=actor.org_id,
         job_type="workflow_run",
@@ -505,7 +504,9 @@ def _start(
         idempotency_key=f"workflow-run:{run.id}:{reason}",
         created_by=actor.user_id,
     )
-    db.commit()
+
+
+def _schedule_inline(background: BackgroundTasks, job: M.BackgroundJob, created: bool) -> None:
     if created and settings.run_jobs_inline:
         background.add_task(job_svc.run_job_inline, SessionLocal, job.id)
 
@@ -534,6 +535,7 @@ def create_run(
         db.rollback()
         raise HTTPException(422, str(e)) from e
     log(db, actor, "workflow_run", run, after={"workflow": str(wf.id), "version": v.number, "inputs": run.inputs})
+    job, created = _enqueue_run(db, run, actor, reason="start")
     try:
         db.commit()
     except IntegrityError:
@@ -542,7 +544,7 @@ def create_run(
         if prior is None:
             raise
         return get_run(prior.id, db, actor)
-    _start(db, background, run, actor, reason="start")
+    _schedule_inline(background, job, created)
     return get_run(run.id, db, actor)
 
 
@@ -728,8 +730,9 @@ def retry_run(
         db.rollback()
         raise HTTPException(422, str(e)) from e
     log(db, actor, "workflow_retry", run, after={"retry_of": str(old.id)})
+    job, created = _enqueue_run(db, run, actor, reason="retry")
     db.commit()
-    _start(db, background, run, actor, reason="retry")
+    _schedule_inline(background, job, created)
     return get_run(run.id, db, actor)
 
 
@@ -751,9 +754,13 @@ def decide_approval(
     except NodeError as e:
         raise HTTPException(409, str(e)) from e
     log(db, actor, f"workflow_{body.decision}", approval, after={"note": body.note})
-    db.commit()
+    job: M.BackgroundJob | None = None
+    created = False
     if body.decision == "approve":
-        _start(db, background, run, actor, reason=f"approve:{approval.id}")
+        job, created = _enqueue_run(db, run, actor, reason=f"approve:{approval.id}")
+    db.commit()
+    if job is not None:
+        _schedule_inline(background, job, created)
     return get_run(run.id, db, actor)
 
 
