@@ -7,7 +7,7 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
@@ -311,7 +311,11 @@ def change_password(
 
 
 @router.post("/auth/password-reset/request")
-def request_password_reset(body: PasswordResetRequestIn, db: Session = Depends(get_session)) -> dict[str, str]:
+def request_password_reset(
+    body: PasswordResetRequestIn,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_session),
+) -> dict[str, str]:
     """Always returns 200 with a generic message to avoid user enumeration."""
     email = body.email.lower().strip()
     user = db.scalar(select(M.User).where(M.User.email == email))
@@ -330,7 +334,8 @@ def request_password_reset(body: PasswordResetRequestIn, db: Session = Depends(g
         log(db, actor, "password_reset_request", user)
         db.commit()
         reset_url = f"{settings.app_base_url.rstrip('/')}/reset-password?token={signed}"
-        email_svc.send_email(
+        background_tasks.add_task(
+            email_svc.send_email,
             to=user.email,
             subject="Reset your Veyra password",
             body=f"Use this single-use link within {settings.password_reset_ttl_minutes} minutes: {reset_url}",
@@ -514,6 +519,7 @@ def _active_owner_count(db: Session, org_id: uuid.UUID) -> int:
 @router.post("/users/invitations", response_model=InvitationCreatedOut, status_code=201)
 def create_invitation(
     body: InvitationCreateIn,
+    background_tasks: BackgroundTasks,
     actor: Actor = Depends(require_admin),
     db: Session = Depends(get_session),
 ):
@@ -557,7 +563,8 @@ def create_invitation(
 
     invite_url = f"{settings.app_base_url.rstrip('/')}/accept-invite?token={raw_token}"
     if not exists_elsewhere:
-        email_svc.send_email(
+        background_tasks.add_task(
+            email_svc.send_email,
             to=email,
             subject="You have been invited to Veyra",
             body=f"Accept your invitation (role: {body.role}): {invite_url}",

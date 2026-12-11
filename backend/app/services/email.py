@@ -55,8 +55,11 @@ def send_email(to: str, subject: str, body: str, kind: str) -> None:
         return
     domain = to.split("@")[-1] if "@" in to else ""
     if settings.smtp_host:
-        _send_via_smtp(msg)
-        logger.info("email_sent_smtp", extra={"kind": kind, "recipient_domain": domain})
+        try:
+            _send_via_smtp(msg)
+            logger.info("email_sent_smtp", extra={"kind": kind, "recipient_domain": domain})
+        except Exception:
+            logger.exception("email_send_failed", extra={"kind": kind, "recipient_domain": domain})
         return
     # Local/unconfigured fallback: structured metadata only — never log reset/invite tokens.
     logger.warning("email_transport_unconfigured", extra={"kind": kind, "recipient_domain": domain})
