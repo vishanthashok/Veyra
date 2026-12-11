@@ -436,13 +436,25 @@ def test_four_eyes_separation_on_all_three_approval_surfaces(role_clients):
         },
     )
 
-    # 1. Lease rule drafted by owner -> owner cannot self-approve; reviewer can.
+    # 1. Lease rule drafted by owner -> owner cannot self-approve; reviewer API key cannot bypass; human reviewer can.
     rule = owner.post(
         f"/api/v1/properties/{pid}/lease-rules",
         json={"ref": "LR-4E", "pools": [{"pool": "CAM", "method": "pro_rata", "denominator_sqft": "10000"}]},
     ).json()
     assert owner.post(f"/api/v1/lease-rules/{rule['id']}/approve", json={"note": "self"}).status_code == 403
     assert preparer.post(f"/api/v1/lease-rules/{rule['id']}/approve", json={"note": "prep"}).status_code == 403
+    rev_key = owner.post(
+        "/api/v1/api-keys", json={"name": "Bypass Attempt", "role": "reviewer", "scopes": ["reviews"]}
+    ).json()["key"]
+    with TestClient(app) as api_c:
+        assert (
+            api_c.post(
+                f"/api/v1/lease-rules/{rule['id']}/approve",
+                json={"note": "api key"},
+                headers={"X-API-Key": rev_key},
+            ).status_code
+            == 403
+        )
     assert reviewer.post(f"/api/v1/lease-rules/{rule['id']}/approve", json={"note": "independent"}).status_code == 200
 
     # If unapproved and updated by admin, admin cannot self-approve, while owner now can.

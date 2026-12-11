@@ -415,8 +415,13 @@ require_admin = require_roles(ADMIN_ROLES, allow_api_key=False)
 
 
 def enforce_four_eyes(preparer_id: uuid.UUID | None, actor: Actor, item_label: str) -> None:
-    """Prevent the same person from both preparing and approving an item."""
-    if preparer_id is not None and actor.user_id is not None and preparer_id == actor.user_id:
+    """Prevent the same person (or an API key) from bypassing independent human review."""
+    if actor.api_key_id is not None or actor.user_id is None:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"Separation of duties: an independent human reviewer session is required to approve this {item_label}.",
+        )
+    if preparer_id is not None and preparer_id == actor.user_id:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
             f"Separation of duties: the user who prepared this {item_label} cannot also approve it.",
