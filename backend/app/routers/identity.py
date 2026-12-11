@@ -342,10 +342,12 @@ def confirm_password_reset(body: PasswordResetConfirmIn, db: Session = Depends(g
     uid, jti = load_password_reset_token(body.token)
     now = datetime.now(UTC)
     row = db.scalar(
-        select(M.PasswordResetToken).where(
+        select(M.PasswordResetToken)
+        .where(
             M.PasswordResetToken.user_id == uid,
             M.PasswordResetToken.token_hash == hash_secret(jti),
         )
+        .with_for_update()
     )
     if row is None or row.used_at is not None or row.expires_at <= now:
         raise HTTPException(400, "Invalid or expired password reset token.")
@@ -518,8 +520,15 @@ def create_invitation(
         raise HTTPException(422, "Enter a valid email address.")
     if body.role == "owner" and actor.role != "owner":
         raise HTTPException(403, "Only an organization owner can invite another owner.")
-    if db.scalar(select(M.User).where(M.User.email == email)) is not None:
-        raise HTTPException(409, "A user with this email already exists.")
+    existing_in_org = db.scalar(
+        select(M.User).where(M.User.email == email, M.User.organization_id == actor.org_id)
+    )
+    if existing_in_org is not None:
+        raise HTTPException(409, "A user with this email already exists in this organization.")
+    # Do not disclose whether this email belongs to a different organization.
+    exists_elsewhere = (
+        db.scalar(select(M.User.id).where(M.User.email == email, M.User.organization_id != actor.org_id)) is not None
+    )
 
     raw_token = secrets.token_urlsafe(32)
     now = datetime.now(UTC)
@@ -547,12 +556,13 @@ def create_invitation(
     db.commit()
 
     invite_url = f"{settings.app_base_url.rstrip('/')}/accept-invite?token={raw_token}"
-    email_svc.send_email(
-        to=email,
-        subject="You have been invited to Veyra",
-        body=f"Accept your invitation (role: {body.role}): {invite_url}",
-        kind="user_invite",
-    )
+    if not exists_elsewhere:
+        email_svc.send_email(
+            to=email,
+            subject="You have been invited to Veyra",
+            body=f"Accept your invitation (role: {body.role}): {invite_url}",
+            kind="user_invite",
+        )
     return InvitationCreatedOut(
         id=inv.id,
         email=inv.email,
@@ -632,6 +642,8 @@ def change_user_role(
     actor: Actor = Depends(require_admin),
     db: Session = Depends(get_session),
 ):
+    # Lock the organization row to serialize concurrent owner demotions/deactivations.
+    db.scalar(select(M.Organization).where(M.Organization.id == actor.org_id).with_for_update())
     target = get_owned(db, M.User, uid, actor)
     if actor.role != "owner" and (target.role == "owner" or body.role == "owner"):
         raise HTTPException(403, "Only an organization owner can assign or modify the owner role.")
@@ -654,6 +666,8 @@ def change_user_role(
 
 @router.post("/users/{uid}/deactivate", response_model=UserOut)
 def deactivate_user(uid: uuid.UUID, actor: Actor = Depends(require_admin), db: Session = Depends(get_session)):
+    # Lock the organization row to serialize concurrent owner demotions/deactivations.
+    db.scalar(select(M.Organization).where(M.Organization.id == actor.org_id).with_for_update())
     target = get_owned(db, M.User, uid, actor)
     if target.id == actor.user_id:
         raise HTTPException(409, "You cannot deactivate your own account.")
