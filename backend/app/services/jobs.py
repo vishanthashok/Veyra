@@ -66,11 +66,13 @@ def enqueue_job(
     """
     if job_type not in JOB_TYPES and job_type not in _HANDLERS:
         raise ValueError(f"Unknown job_type: {job_type}")
-    if idempotency_key:
+    scoped_key = f"{job_type}:{idempotency_key}"[:200] if idempotency_key else None
+    if scoped_key:
         existing = db.scalar(
             select(M.BackgroundJob).where(
                 M.BackgroundJob.organization_id == org_id,
-                M.BackgroundJob.idempotency_key == idempotency_key,
+                M.BackgroundJob.job_type == job_type,
+                M.BackgroundJob.idempotency_key == scoped_key,
             )
         )
         if existing is not None:
@@ -80,7 +82,7 @@ def enqueue_job(
         organization_id=org_id,
         job_type=job_type,
         status="queued",
-        idempotency_key=idempotency_key,
+        idempotency_key=scoped_key,
         payload=payload,
         max_attempts=max_attempts if max_attempts is not None else settings.job_max_attempts,
         next_run_at=next_run_at or datetime.now(UTC),
@@ -92,11 +94,12 @@ def enqueue_job(
             db.flush()
         return job, True
     except IntegrityError:
-        if idempotency_key:
+        if scoped_key:
             existing = db.scalar(
                 select(M.BackgroundJob).where(
                     M.BackgroundJob.organization_id == org_id,
-                    M.BackgroundJob.idempotency_key == idempotency_key,
+                    M.BackgroundJob.job_type == job_type,
+                    M.BackgroundJob.idempotency_key == scoped_key,
                 )
             )
             if existing is not None:
