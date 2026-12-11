@@ -38,9 +38,7 @@ class Settings(BaseSettings):
 
     @property
     def mfa_enforced_for_admins(self) -> bool:
-        if self.enforce_mfa_for_admins is not None:
-            return self.enforce_mfa_for_admins
-        return self.env == "production"
+        return bool(self.enforce_mfa_for_admins)
 
     @property
     def google_oidc_enabled(self) -> bool:

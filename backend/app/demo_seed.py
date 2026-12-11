@@ -25,6 +25,7 @@ REPO = Path(__file__).resolve().parents[2]
 DATA = REPO / "demo" / "data"
 DEMO_EMAIL = "demo@veyra.local"
 DEMO_PREPARER_EMAIL = "preparer@veyra.local"
+DEMO_REVIEWER_EMAIL = "reviewer@veyra.local"
 DEMO_PASSWORD = os.environ.get("VEYRA_DEMO_PASSWORD", "veyra-demo-2026")
 PROPERTY_NAME = "Mesquite Crossing (Synthetic)"
 
@@ -80,10 +81,33 @@ def ensure_org_preparer(owner_email: str, password: str) -> str:
         return prep_email
 
 
+def ensure_org_reviewer(owner_email: str, password: str) -> str:
+    """Ensure a reviewer user exists in owner_email's org (works even when admin MFA is enforced)."""
+    with SessionLocal() as db:
+        owner = db.scalar(select(User).where(User.email == owner_email))
+        if owner is None:
+            raise RuntimeError(f"Owner {owner_email} not found")
+        rev_email = (
+            DEMO_REVIEWER_EMAIL if owner_email == DEMO_EMAIL else f"reviewer+{owner.organization_id.hex[:8]}@test.local"
+        )
+        rev = db.scalar(select(User).where(User.email == rev_email))
+        if rev is None:
+            rev = User(
+                organization_id=owner.organization_id,
+                email=rev_email,
+                name="Demo Reviewer",
+                password_hash=hash_password(password),
+                role="reviewer",
+            )
+            db.add(rev)
+            db.commit()
+        return rev_email
+
+
 def sync_demo_password(email=DEMO_EMAIL, password=DEMO_PASSWORD) -> None:
     """Make the stored demo password match VEYRA_DEMO_PASSWORD, so changing the config var works."""
     with SessionLocal() as db:
-        for target_email in (email, DEMO_PREPARER_EMAIL):
+        for target_email in (email, DEMO_PREPARER_EMAIL, DEMO_REVIEWER_EMAIL):
             user = db.scalar(select(User).where(User.email == target_email))
             if user is not None:
                 user.password_hash = hash_password(password)
@@ -176,8 +200,9 @@ def seed(client, data_dir: Path = DATA, email=DEMO_EMAIL, password=DEMO_PASSWORD
     bills = _upload(client, pid, "billings", data_dir / "mesquite_crossing_billings_2026_synthetic.csv")
     rules = _upload(client, pid, "lease_rules", data_dir / "mesquite_crossing_lease_rules_synthetic.csv")
 
-    # Switch to the reviewer/owner account to review mappings, approve rules (four-eyes), and run audit.
-    _ok(client.post("/api/v1/auth/login", json={"email": email, "password": password}))
+    # Switch to the reviewer account to review mappings, approve rules (four-eyes), and run audit.
+    rev_email = ensure_org_reviewer(email, password)
+    _ok(client.post("/api/v1/auth/login", json={"email": rev_email, "password": password}))
     for acct, _name, cat, status, why in generate.MAPPINGS:
         _ok(
             client.put(
@@ -199,6 +224,8 @@ def seed(client, data_dir: Path = DATA, email=DEMO_EMAIL, password=DEMO_PASSWORD
         )
 
     run = _ok(client.post(f"/api/v1/properties/{pid}/audit-runs", json={"period_id": period["id"]}))
+    # Restore owner session for callers (e.g. tests and --reports).
+    _ok(client.post("/api/v1/auth/login", json={"email": email, "password": password}))
     return {
         "property_id": pid,
         "period_id": period["id"],
