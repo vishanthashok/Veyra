@@ -26,7 +26,6 @@ from urllib.parse import quote, urlencode, urlparse
 import httpx
 from fastapi import HTTPException
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
-
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 

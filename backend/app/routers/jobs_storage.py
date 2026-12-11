@@ -89,14 +89,14 @@ def get_job(jid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = 
 def _enforce_job_retry_permission(actor: Actor, job_type: str) -> None:
     """Enforce the original action's role and API key scope before retrying a job."""
     if job_type == "retention_purge":
-        if actor.is_api_key or actor.role not in ADMIN_ROLES:
+        if actor.api_key_id is not None or actor.role not in ADMIN_ROLES:
             raise HTTPException(403, "Only organization administrators can retry retention purge jobs.")
         return
     required_scope = {
         "import_commit": "imports",
         "workflow_run": "workflows",
     }.get(job_type)
-    if required_scope and actor.is_api_key and not ({"*", required_scope} & set(actor.scopes)):
+    if required_scope and actor.api_key_id is not None and not ({"*", required_scope} & set(actor.api_key_scopes)):
         raise HTTPException(403, f"API key lacks required scope '{required_scope}' to retry {job_type} jobs.")
 
 

@@ -138,7 +138,8 @@ def execute(session_factory: Any, run_id: uuid.UUID) -> None:
                     if run is not None and run.status not in TERMINAL:
                         run.status = "failed"
                         run.error = (
-                            "The run stopped unexpectedly. Retry it; if it fails again, contact support with the run ID."
+                            "The run stopped unexpectedly. Retry it; if it fails again, "
+                            "contact support with the run ID."
                         )
                         run.finished_at = _now()
                         for s in db.scalars(select(M.WorkflowStepRun).where(M.WorkflowStepRun.run_id == run_id)):
