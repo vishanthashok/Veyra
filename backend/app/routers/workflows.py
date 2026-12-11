@@ -30,7 +30,8 @@ from ..auth import (
 from ..config import settings
 from ..db import SessionLocal, get_session
 from ..scoping import get_owned, idempotency_key, log, scoped
-from ..services.imports import sha256
+from ..services import jobs as job_svc
+from ..services import storage
 from ..workflows import engine, graph
 from ..workflows import templates as T
 from ..workflows.nodes import REGISTRY
@@ -442,15 +443,16 @@ async def upload_file(
         preview = read_spreadsheet(name, content).preview(20)
     except NodeError as e:
         raise HTTPException(422, str(e)) from e
+    ctype = "text/csv" if fmt == "csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    digest, skey = storage.store_blob(actor.org_id, content, content_type=ctype, db=db)
     sf = M.SourceFile(
         organization_id=actor.org_id,
         filename=name,
-        content_type="text/csv"
-        if fmt == "csv"
-        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        sha256=sha256(content),
+        content_type=ctype,
+        sha256=digest,
         size_bytes=len(content),
-        content=content,
+        storage_key=skey,
+        content=None,
         uploaded_by=actor.user_id,
     )
     db.add(sf)
@@ -477,7 +479,9 @@ def preview_file(
 ) -> dict[str, Any]:
     sf = get_owned(db, M.SourceFile, fid, actor)
     try:
-        return read_spreadsheet(sf.filename, sf.content, sheet=sheet, header_row=header_row).preview(20)
+        return read_spreadsheet(sf.filename, storage.read_source_file(sf), sheet=sheet, header_row=header_row).preview(
+            20
+        )
     except NodeError as e:
         raise HTTPException(422, str(e)) from e
 
@@ -485,8 +489,26 @@ def preview_file(
 # ----------------------------------------------------------------------------------------- runs
 
 
-def _start(background: BackgroundTasks, run_id: uuid.UUID) -> None:
-    background.add_task(engine.execute, SessionLocal, run_id)
+def _enqueue_run(
+    db: Session,
+    run: M.WorkflowRun,
+    actor: Actor,
+    reason: str = "start",
+) -> tuple[M.BackgroundJob, bool]:
+    """Enqueue the WorkflowRun onto the Postgres job queue inside the caller's transaction."""
+    return job_svc.enqueue_job(
+        db,
+        org_id=actor.org_id,
+        job_type="workflow_run",
+        payload={"run_id": str(run.id)},
+        idempotency_key=f"workflow-run:{run.id}:{reason}",
+        created_by=actor.user_id,
+    )
+
+
+def _schedule_inline(background: BackgroundTasks, job: M.BackgroundJob, created: bool) -> None:
+    if created and settings.run_jobs_inline:
+        background.add_task(job_svc.run_job_inline, SessionLocal, job.id)
 
 
 @router.post("/workflows/{wid}/runs", status_code=201)
@@ -513,6 +535,7 @@ def create_run(
         db.rollback()
         raise HTTPException(422, str(e)) from e
     log(db, actor, "workflow_run", run, after={"workflow": str(wf.id), "version": v.number, "inputs": run.inputs})
+    job, created = _enqueue_run(db, run, actor, reason="start")
     try:
         db.commit()
     except IntegrityError:
@@ -521,7 +544,7 @@ def create_run(
         if prior is None:
             raise
         return get_run(prior.id, db, actor)
-    _start(background, run.id)
+    _schedule_inline(background, job, created)
     return get_run(run.id, db, actor)
 
 
@@ -661,7 +684,7 @@ def step_data(
     )
     if art is None:
         raise HTTPException(404, "This step has no data for that output.")
-    t = Table.from_json_bytes(art.content)
+    t = Table.from_json_bytes(storage.read_artifact(art))
     rows = t.rows[offset : offset + limit]
     return {
         "columns": t.columns,
@@ -707,8 +730,9 @@ def retry_run(
         db.rollback()
         raise HTTPException(422, str(e)) from e
     log(db, actor, "workflow_retry", run, after={"retry_of": str(old.id)})
+    job, created = _enqueue_run(db, run, actor, reason="retry")
     db.commit()
-    _start(background, run.id)
+    _schedule_inline(background, job, created)
     return get_run(run.id, db, actor)
 
 
@@ -730,9 +754,13 @@ def decide_approval(
     except NodeError as e:
         raise HTTPException(409, str(e)) from e
     log(db, actor, f"workflow_{body.decision}", approval, after={"note": body.note})
-    db.commit()
+    job: M.BackgroundJob | None = None
+    created = False
     if body.decision == "approve":
-        _start(background, run.id)
+        job, created = _enqueue_run(db, run, actor, reason=f"approve:{approval.id}")
+    db.commit()
+    if job is not None:
+        _schedule_inline(background, job, created)
     return get_run(run.id, db, actor)
 
 
@@ -745,7 +773,7 @@ def download_artifact(
         raise HTTPException(404, "WorkflowArtifact not found")
     safe = "".join(ch for ch in art.name if ch.isalnum() or ch in "-_ .") or "output"
     return Response(
-        content=art.content,
+        content=storage.read_artifact(art),
         media_type=art.content_type,
         headers={
             "Content-Disposition": f'attachment; filename="{safe}"',

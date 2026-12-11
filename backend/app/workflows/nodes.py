@@ -217,7 +217,11 @@ def _run_upload(ctx: Context, _inp: Inputs, c: dict[str, Any]) -> NodeResult:
     if sf is None or sf.organization_id != ctx.org_id:
         raise NodeError("The uploaded file was not found.")
     header_row = int(to_decimal(str(cfg(c, UPLOAD_FIELDS, "header_row"))) or 1)
-    t = read_spreadsheet(sf.filename, sf.content, sheet=str(c.get("sheet") or ""), header_row=max(header_row, 1))
+    from ..services import storage
+
+    t = read_spreadsheet(
+        sf.filename, storage.read_source_file(sf), sheet=str(c.get("sheet") or ""), header_row=max(header_row, 1)
+    )
     expected = _list(c.get("expected_columns"))
     if expected:
         t.require(*expected, node=ctx.label)
