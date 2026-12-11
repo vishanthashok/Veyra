@@ -224,6 +224,13 @@ class S3ObjectStore:
         self.access_key_id = access_key_id
         self.secret_access_key = secret_access_key
         self.endpoint_url = endpoint_url.rstrip("/")
+        if self.endpoint_url:
+            parsed = urlparse(self.endpoint_url)
+            scheme = (parsed.scheme or "https").lower()
+            if settings.env == "production" and scheme != "https":
+                raise StorageError("S3 endpoint_url must use https:// in production.")
+            if scheme not in ("http", "https") or not parsed.netloc:
+                raise StorageError("Invalid S3 endpoint_url.")
         self.force_path_style = force_path_style or bool(endpoint_url)
 
     def _target(self, key: str) -> tuple[str, str, str]:
