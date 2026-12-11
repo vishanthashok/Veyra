@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import models as M
-from ..auth import Actor, current_actor
+from ..auth import Actor, require_importer, require_read
 from ..config import settings
 from ..db import SessionLocal, get_session
 from ..schemas import CommitIn, CommitOut, ImportOut, ImportPreview
@@ -67,7 +67,7 @@ async def upload(
     kind: str = Form(...),
     file: UploadFile = File(...),
     idem: str | None = Header(None, alias="Idempotency-Key"),
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_importer),
     db: Session = Depends(get_session),
 ):
     get_owned(db, M.Property, pid, actor)
@@ -130,7 +130,9 @@ async def upload(
 
 
 @router.post("/imports/{bid}/validate", response_model=CommitOut)
-def validate(bid: uuid.UUID, body: CommitIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def validate(
+    bid: uuid.UUID, body: CommitIn, actor: Actor = Depends(require_importer), db: Session = Depends(get_session)
+):
     """Dry run: the exact accept/reject result a commit would produce. Writes nothing."""
     batch = get_owned(db, M.ImportBatch, bid, actor)
     result = _plan(db, actor, batch, body)
@@ -146,7 +148,7 @@ def commit(
     bid: uuid.UUID,
     body: CommitIn,
     request: Request,
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_importer),
     db: Session = Depends(get_session),
 ):
     batch = get_owned(db, M.ImportBatch, bid, actor)
@@ -200,7 +202,7 @@ def _plan(db, actor, batch: M.ImportBatch, body: CommitIn) -> dict:
 
 
 @router.get("/properties/{pid}/imports", response_model=list[ImportOut])
-def history(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def history(pid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     get_owned(db, M.Property, pid, actor)
     batches = db.scalars(
         scoped(M.ImportBatch, actor).where(M.ImportBatch.property_id == pid).order_by(M.ImportBatch.created_at.desc())
@@ -209,7 +211,7 @@ def history(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session =
 
 
 @router.get("/imports/{bid}/errors.csv")
-def error_report(bid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def error_report(bid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     batch = get_owned(db, M.ImportBatch, bid, actor)
     buf = io.StringIO()
     w = csv.writer(buf)

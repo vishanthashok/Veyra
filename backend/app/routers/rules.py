@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import models as M
-from ..auth import Actor, current_actor
+from ..auth import Actor, enforce_four_eyes, require_preparer, require_read, require_reviewer
 from ..db import get_session
 from ..schemas import AllocationRuleOut, LeaseRuleIn, LeaseRuleOut, ReviewIn
 from ..scoping import get_owned, log, scoped
@@ -37,7 +37,7 @@ def _dump(db, r):
 
 
 @router.get("/properties/{pid}/lease-rules", response_model=list[LeaseRuleOut])
-def list_rules(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def list_rules(pid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     get_owned(db, M.Property, pid, actor)
     rules = db.scalars(scoped(M.LeaseRule, actor).where(M.LeaseRule.property_id == pid).order_by(M.LeaseRule.ref)).all()
     return [_out(db, r) for r in rules]
@@ -58,12 +58,19 @@ def _apply(db, actor, r: M.LeaseRule, body: LeaseRuleIn):
 
 @router.post("/properties/{pid}/lease-rules", response_model=LeaseRuleOut, status_code=201)
 def create_rule(
-    pid: uuid.UUID, body: LeaseRuleIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    pid: uuid.UUID, body: LeaseRuleIn, actor: Actor = Depends(require_preparer), db: Session = Depends(get_session)
 ):
     get_owned(db, M.Property, pid, actor)
     if db.scalar(scoped(M.LeaseRule, actor).where(M.LeaseRule.property_id == pid, M.LeaseRule.ref == body.ref)):
         raise HTTPException(409, f"Lease rule {body.ref} already exists.")
-    r = M.LeaseRule(organization_id=actor.org_id, property_id=pid, ref=body.ref, status="draft")
+    r = M.LeaseRule(
+        organization_id=actor.org_id,
+        property_id=pid,
+        ref=body.ref,
+        status="draft",
+        created_by=actor.user_id,
+        updated_by=actor.user_id,
+    )
     db.add(r)
     db.flush()
     _apply(db, actor, r, body)
@@ -75,7 +82,7 @@ def create_rule(
 
 @router.put("/lease-rules/{rid}", response_model=LeaseRuleOut)
 def update_rule(
-    rid: uuid.UUID, body: LeaseRuleIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    rid: uuid.UUID, body: LeaseRuleIn, actor: Actor = Depends(require_preparer), db: Session = Depends(get_session)
 ):
     r = get_owned(db, M.LeaseRule, rid, actor)
     if r.status == "approved":
@@ -83,6 +90,7 @@ def update_rule(
     before = _dump(db, r)
     _apply(db, actor, r, body)
     r.version += 1  # snapshots cite the version used
+    r.updated_by = actor.user_id
     db.flush()
     log(db, actor, "update", r, before, _dump(db, r))
     db.commit()
@@ -91,9 +99,10 @@ def update_rule(
 
 @router.post("/lease-rules/{rid}/approve", response_model=LeaseRuleOut)
 def approve_rule(
-    rid: uuid.UUID, body: ReviewIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    rid: uuid.UUID, body: ReviewIn, actor: Actor = Depends(require_reviewer), db: Session = Depends(get_session)
 ):
     r = get_owned(db, M.LeaseRule, rid, actor)
+    enforce_four_eyes(r.updated_by or r.created_by, actor, "lease rule")
     if not db.scalar(select(M.AllocationRule).where(M.AllocationRule.lease_rule_id == r.id)):
         raise HTTPException(422, "A lease rule needs at least one pool before approval.")
     r.status = "approved"
@@ -117,7 +126,7 @@ def approve_rule(
 
 @router.post("/lease-rules/{rid}/unapprove", response_model=LeaseRuleOut)
 def unapprove_rule(
-    rid: uuid.UUID, body: ReviewIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    rid: uuid.UUID, body: ReviewIn, actor: Actor = Depends(require_reviewer), db: Session = Depends(get_session)
 ):
     r = get_owned(db, M.LeaseRule, rid, actor)
     r.status = "draft"

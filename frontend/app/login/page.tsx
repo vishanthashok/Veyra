@@ -5,28 +5,95 @@ import { Suspense, useState } from "react";
 import { ErrorBox } from "@/components/app/page";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/input";
-import { api, errorText } from "@/lib/api";
+import { ApiError, api, errorText } from "@/lib/api";
 
 function LoginForm() {
   const router = useRouter();
   const next = useSearchParams().get("next");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [mfaToken, setMfaToken] = useState<string | null>(null);
+  const [mfaCode, setMfaCode] = useState("");
+  const [useRecovery, setUseRecovery] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const destination = next && next.startsWith("/") && !next.startsWith("//") ? next : "/";
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      await api.post("/auth/login", { email, password });
-      router.push(next && next.startsWith("/") && !next.startsWith("//") ? next : "/");
+      if (mfaToken) {
+        const body = useRecovery
+          ? { mfa_token: mfaToken, recovery_code: mfaCode.trim() }
+          : { mfa_token: mfaToken, totp_code: mfaCode.trim() };
+        await api.post("/auth/mfa/challenge", body);
+        router.push(destination);
+      } else {
+        await api.post("/auth/login", { email, password });
+        router.push(destination);
+      }
     } catch (err) {
+      if (!mfaToken && err instanceof ApiError && err.status === 401 && err.details && typeof err.details === "object") {
+        const d = err.details as { mfa_required?: boolean; mfa_token?: string };
+        if (d.mfa_required && d.mfa_token) {
+          setMfaToken(d.mfa_token);
+          setMfaCode("");
+          return;
+        }
+      }
       setError(errorText(err));
     } finally {
       setBusy(false);
     }
+  }
+
+  if (mfaToken) {
+    return (
+      <form onSubmit={submit} className="flex flex-col gap-4" noValidate>
+        <ErrorBox error={error} className="mb-0" />
+        <Field label={useRecovery ? "Recovery code" : "Authenticator code"} required>
+          <Input
+            type="text"
+            inputMode={useRecovery ? "text" : "numeric"}
+            value={mfaCode}
+            onChange={(e) => setMfaCode(e.target.value)}
+            autoComplete="one-time-code"
+            placeholder={useRecovery ? "XXXX-XXXX" : "6-digit code"}
+            autoFocus
+          />
+        </Field>
+        <Button type="submit" variant="primary" size="md" loading={busy}>
+          Verify and sign in
+        </Button>
+        <div className="flex items-center justify-between text-xs text-muted">
+          <button
+            type="button"
+            className="underline"
+            onClick={() => {
+              setUseRecovery(!useRecovery);
+              setMfaCode("");
+              setError(null);
+            }}
+          >
+            {useRecovery ? "Use authenticator code" : "Use a recovery code"}
+          </button>
+          <button
+            type="button"
+            className="underline"
+            onClick={() => {
+              setMfaToken(null);
+              setMfaCode("");
+              setError(null);
+            }}
+          >
+            Back to sign in
+          </button>
+        </div>
+      </form>
+    );
   }
 
   return (

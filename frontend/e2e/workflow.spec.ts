@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { signIn } from "./helpers";
+import { signIn, signInAsPreparer } from "./helpers";
 
 /**
  * Full workflow on a brand-new property: create it, add a period, category and tenant, import a
@@ -70,13 +70,17 @@ test("new property from import to reviewed audit", async ({ page }) => {
   await page.getByRole("button", { name: "Save decision" }).click();
   await expect(page.getByText("All reviewed")).toBeVisible();
 
-  // Lease rule: pro-rata 2,000 / 10,000 = 20%.
+  // Lease rule: preparer drafts pro-rata 2,000 / 10,000 = 20%; reviewer approves (four-eyes).
+  await signInAsPreparer(page);
   await page.goto(`${base}/rules`);
   await page.getByRole("button", { name: "New rule" }).first().click();
   const rd = page.getByRole("dialog", { name: "New lease rule" });
   await rd.getByLabel("Rule reference").fill("LR-101");
   await rd.getByLabel("Denominator sq ft").fill("10000");
   await rd.getByRole("button", { name: "Save draft" }).click();
+  await expect(page.getByText("LR-101", { exact: true })).toBeVisible();
+  await signIn(page);
+  await page.goto(`${base}/rules`);
   await page.getByRole("button", { name: "Review and approve" }).click();
   const ad = page.getByRole("dialog", { name: "Approve LR-101" });
   for (const box of await ad.getByRole("checkbox").all()) await box.check();
@@ -125,13 +129,15 @@ test("new property from import to reviewed audit", async ({ page }) => {
 });
 
 test("blocking errors can be accepted with a note but not resolved by hand", async ({ page }) => {
-  await signIn(page);
+  // Preparer runs the fresh audit; a separate reviewer signs in to accept the exception (four-eyes).
+  await signInAsPreparer(page);
   const props: { id: string; name: string }[] = await page.evaluate(() => fetch("/api/v1/properties").then((r) => r.json()));
   const base = `/properties/${props.find((p) => p.name === "Mesquite Crossing (Synthetic)")!.id}`;
   // A fresh run gives a fresh queue, so the test does not depend on earlier decisions.
   await page.goto(`${base}/audit`);
   await page.getByRole("button", { name: "Run audit" }).click();
   await expect(page.getByText(/Audit complete/)).toBeVisible();
+  await signIn(page);
   await page.goto(`${base}/exceptions`);
   await page.getByRole("button", { name: /Missing lease rule/ }).click();
   const detail = page.getByRole("main");

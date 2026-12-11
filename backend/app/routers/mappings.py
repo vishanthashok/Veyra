@@ -12,7 +12,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from .. import models as M
-from ..auth import Actor, current_actor
+from ..auth import Actor, require_read, require_reviewer
 from ..db import get_session
 from ..schemas import BulkMappingIn, GLAccountOut, GLTransactionOut, MappingIn, Page, ReviewIn
 from ..scoping import get_owned, log, scoped, snapshot
@@ -67,7 +67,7 @@ def _accounts(db, actor, pid, only: list[str] | None = None) -> list[GLAccountOu
 
 
 @router.get("/properties/{pid}/gl-accounts", response_model=list[GLAccountOut])
-def gl_accounts(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def gl_accounts(pid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     get_owned(db, M.Property, pid, actor)
     return [a for a in _accounts(db, actor, pid) if a.transaction_count > 0]
 
@@ -80,7 +80,7 @@ def gl_transactions(
     excluded: bool | None = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(100, ge=1, le=500),
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_read),
     db: Session = Depends(get_session),
 ):
     """Paginated, filterable transaction list (F-13)."""
@@ -110,14 +110,14 @@ def gl_transactions(
 
 @router.post("/gl-transactions/{tid}/exclude", response_model=GLTransactionOut)
 def exclude_transaction(
-    tid: uuid.UUID, body: ReviewIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    tid: uuid.UUID, body: ReviewIn, actor: Actor = Depends(require_reviewer), db: Session = Depends(get_session)
 ):
     return _set_excluded(tid, True, body, actor, db)
 
 
 @router.post("/gl-transactions/{tid}/include", response_model=GLTransactionOut)
 def include_transaction(
-    tid: uuid.UUID, body: ReviewIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    tid: uuid.UUID, body: ReviewIn, actor: Actor = Depends(require_reviewer), db: Session = Depends(get_session)
 ):
     return _set_excluded(tid, False, body, actor, db)
 
@@ -194,7 +194,7 @@ def set_mapping(
     pid: uuid.UUID,
     gl_account: str,
     body: MappingIn,
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_reviewer),
     db: Session = Depends(get_session),
 ):
     get_owned(db, M.Property, pid, actor)
@@ -206,7 +206,7 @@ def set_mapping(
 
 @router.post("/properties/{pid}/mappings/bulk", response_model=list[GLAccountOut])
 def bulk_mapping(
-    pid: uuid.UUID, body: BulkMappingIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    pid: uuid.UUID, body: BulkMappingIn, actor: Actor = Depends(require_reviewer), db: Session = Depends(get_session)
 ):
     """One reviewed decision applied to several accounts. Each account gets its own audit record."""
     get_owned(db, M.Property, pid, actor)
@@ -220,7 +220,7 @@ def bulk_mapping(
 
 @router.get("/properties/{pid}/mappings/{gl_account}/history")
 def mapping_history(
-    pid: uuid.UUID, gl_account: str, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    pid: uuid.UUID, gl_account: str, actor: Actor = Depends(require_read), db: Session = Depends(get_session)
 ):
     get_owned(db, M.Property, pid, actor)
     users = {u.id: u.name for u in db.scalars(scoped(M.User, actor))}

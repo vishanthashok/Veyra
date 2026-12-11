@@ -374,10 +374,14 @@ def stage_lease_rules(db, actor, batch, rows, match: TenantMatcher, filename: st
                 status="draft",
                 admin_fee_pools=[],
                 unsupported_terms=[],
+                created_by=actor.user_id,
+                updated_by=actor.user_id,
             )
             db.add(lr)
             db.flush()
             rules[ref] = lr
+        else:
+            lr.updated_by = actor.user_id
         if v.get("admin_fee_pct") is not None:
             lr.admin_fee_pct = v["admin_fee_pct"]
             lr.admin_fee_pools = split_list(v.get("admin_fee_pools"))

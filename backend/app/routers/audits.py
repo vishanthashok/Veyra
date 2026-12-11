@@ -7,7 +7,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import models as M
-from ..auth import Actor, current_actor
+from ..auth import (
+    REVIEWER_ROLES,
+    Actor,
+    enforce_four_eyes,
+    require_audit_runner,
+    require_read,
+)
 from ..db import get_session
 from ..schemas import AuditRunIn, ExceptionAssign, ExceptionPatch
 from ..scoping import get_owned, idempotency_key, log, scoped
@@ -62,7 +68,7 @@ def create_run(
     pid: uuid.UUID,
     body: AuditRunIn,
     idem: str | None = Header(None, alias="Idempotency-Key"),
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_audit_runner),
     db: Session = Depends(get_session),
 ):
     prop = get_owned(db, M.Property, pid, actor)
@@ -80,7 +86,7 @@ def create_run(
 
 
 @router.get("/properties/{pid}/audit-runs")
-def list_runs(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def list_runs(pid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     get_owned(db, M.Property, pid, actor)
     runs = db.scalars(
         scoped(M.AuditRun, actor).where(M.AuditRun.property_id == pid).order_by(M.AuditRun.created_at.desc())
@@ -89,7 +95,7 @@ def list_runs(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session
 
 
 @router.get("/audit-runs/{rid}")
-def get_run(rid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def get_run(rid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     run = get_owned(db, M.AuditRun, rid, actor)
     names = _tenant_names(run, db, actor)
     results = db.scalars(select(M.AuditResult).where(M.AuditResult.audit_run_id == run.id)).all()
@@ -118,13 +124,13 @@ def get_run(rid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session =
 
 
 @router.post("/audit-runs/{rid}/verify")
-def verify_run(rid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def verify_run(rid: uuid.UUID, actor: Actor = Depends(require_audit_runner), db: Session = Depends(get_session)):
     """Re-run the engine on the stored snapshot. Proves the run is reproducible."""
     return A.verify(db, get_owned(db, M.AuditRun, rid, actor))
 
 
 @router.get("/audit-results/{rid}/trace")
-def get_trace(rid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def get_trace(rid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     res = get_owned(db, M.AuditResult, rid, actor)
     run = db.get(M.AuditRun, res.audit_run_id)
     tr = db.scalar(select(M.CalculationTrace).where(M.CalculationTrace.audit_result_id == res.id))
@@ -180,7 +186,7 @@ def list_exceptions(
     status: str | None = None,
     severity: str | None = None,
     type: str | None = None,
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_read),
     db: Session = Depends(get_session),
 ):
     run = get_owned(db, M.AuditRun, rid, actor)
@@ -199,9 +205,17 @@ def list_exceptions(
 
 @router.patch("/exceptions/{eid}")
 def patch_exception(
-    eid: uuid.UUID, body: ExceptionPatch, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    eid: uuid.UUID,
+    body: ExceptionPatch,
+    actor: Actor = Depends(require_audit_runner),
+    db: Session = Depends(get_session),
 ):
     e = get_owned(db, M.AuditExceptionRow, eid, actor)
+    if body.status in ("accepted", "resolved", "reopened"):
+        if actor.role not in REVIEWER_ROLES:
+            raise HTTPException(403, "Only reviewers can accept, resolve, or reopen exceptions.")
+        if actor.api_key_id is not None and "reviews" not in actor.api_key_scopes:
+            raise HTTPException(403, "API key lacks required scope: reviews.")
     if body.status == e.status:
         raise HTTPException(409, f"Exception is already {e.status}.")
     if body.status not in TRANSITIONS.get(e.status, set()):
@@ -212,6 +226,10 @@ def patch_exception(
             "Blocking errors are not resolved by hand. Fix the data and re-run the "
             "audit, or accept the exception with a documented reason.",
         )
+    if body.status == "accepted":
+        run_for_check = db.get(M.AuditRun, e.audit_run_id)
+        if run_for_check is not None:
+            enforce_four_eyes(run_for_check.created_by, actor, "audit exception")
     before = {"status": e.status, "note": e.resolution_note}
     e.status = body.status
     e.resolution_note = body.note
@@ -234,7 +252,10 @@ def patch_exception(
 
 @router.put("/exceptions/{eid}/assignee")
 def assign_exception(
-    eid: uuid.UUID, body: ExceptionAssign, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    eid: uuid.UUID,
+    body: ExceptionAssign,
+    actor: Actor = Depends(require_audit_runner),
+    db: Session = Depends(get_session),
 ):
     e = get_owned(db, M.AuditExceptionRow, eid, actor)
     if body.user_id is not None:
@@ -257,7 +278,7 @@ def assign_exception(
 
 
 @router.get("/exceptions/{eid}/history")
-def exception_history(eid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def exception_history(eid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     e = get_owned(db, M.AuditExceptionRow, eid, actor)
     users = {u.id: u.name for u in db.scalars(scoped(M.User, actor))}
     rows = db.scalars(
@@ -276,9 +297,17 @@ def exception_history(eid: uuid.UUID, actor: Actor = Depends(current_actor), db:
 
 
 @router.get("/users")
-def list_users(actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def list_users(actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     return [
-        {"id": str(u.id), "name": u.name, "email": u.email}
+        {
+            "id": str(u.id),
+            "name": u.name,
+            "email": u.email,
+            "role": u.role,
+            "is_active": u.is_active,
+            "mfa_enabled": u.mfa_enabled,
+            "last_login_at": u.last_login_at.isoformat() if u.last_login_at else None,
+        }
         for u in db.scalars(scoped(M.User, actor).order_by(M.User.name))
     ]
 
@@ -288,7 +317,7 @@ def list_users(actor: Actor = Depends(current_actor), db: Session = Depends(get_
 
 @router.get("/audit-runs/{rid}/reports/{kind}.xlsx")
 def download_report(
-    rid: uuid.UUID, kind: str, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    rid: uuid.UUID, kind: str, actor: Actor = Depends(require_read), db: Session = Depends(get_session)
 ):
     run = get_owned(db, M.AuditRun, rid, actor)
     if kind not in R.KINDS:
@@ -319,7 +348,7 @@ def property_exceptions(
     run: str = Query("latest"),
     status: str | None = None,
     severity: str | None = None,
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_read),
     db: Session = Depends(get_session),
 ):
     """Review queue for one property, from the latest run by default."""

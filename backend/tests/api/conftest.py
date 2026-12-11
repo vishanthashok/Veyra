@@ -36,9 +36,11 @@ def schema():
 def user_factory():
     from app.demo_seed import ensure_demo_user
 
-    def make():
+    def make(role: str = "owner", org_id=None, name: str = "Test User"):
         email = f"user-{uuid.uuid4().hex[:8]}@test.local"
-        ensure_demo_user(email=email, password="pw-test-123", org_name=f"Org {email}")
+        ensure_demo_user(
+            email=email, password="pw-test-123", org_name=f"Org {email}", role=role, org_id=org_id, name=name
+        )
         return email, "pw-test-123"
 
     return make
@@ -51,6 +53,22 @@ def client(user_factory):
     from app.main import app
 
     email, pw = user_factory()
+    with TestClient(app) as c:
+        r = c.post("/api/v1/auth/login", json={"email": email, "password": pw})
+        assert r.status_code == 200
+        c.creds = (email, pw)
+        c.org_id = uuid.UUID(r.json()["org_id"])
+        yield c
+
+
+@pytest.fixture
+def reviewer_client(client, user_factory):
+    """A second user (reviewer) in the same organization as `client`, for four-eyes approval tests."""
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    email, pw = user_factory(role="reviewer", org_id=client.org_id, name="Second Reviewer")
     with TestClient(app) as c:
         r = c.post("/api/v1/auth/login", json={"email": email, "password": pw})
         assert r.status_code == 200

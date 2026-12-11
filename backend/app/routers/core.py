@@ -1,11 +1,24 @@
 import uuid
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from .. import models as M
-from ..auth import COOKIE, Actor, current_actor, make_session_token, verify_password
+from ..auth import (
+    COOKIE,
+    MFA_REQUIRED_ROLES,
+    Actor,
+    consume_recovery_code,
+    create_user_session,
+    current_actor,
+    make_mfa_challenge_token,
+    require_preparer,
+    require_read,
+    verify_password,
+    verify_totp,
+)
 from ..config import settings
 from ..core import ratelimit as rl
 from ..db import get_session
@@ -35,21 +48,83 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
         raise HTTPException(
             429, "Too many failed sign-in attempts. Try again later.", headers={"Retry-After": str(wait)}
         )
-    user = db.scalar(select(M.User).where(M.User.email == email))
-    if user is None or not verify_password(user.password_hash, body.password):
+    now = datetime.now(UTC)
+    user = db.scalar(select(M.User).where(M.User.email == email).with_for_update())
+    if user is not None and user.locked_until is not None:
+        if user.locked_until > now:
+            lock_wait = max(1, int((user.locked_until - now).total_seconds()))
+            raise HTTPException(
+                429,
+                "Account is temporarily locked due to too many failed sign-in attempts. Try again later.",
+                headers={"Retry-After": str(lock_wait)},
+            )
+        # Lockout expired: reset stale failure counter so a single typo does not immediately re-lock.
+        user.failed_login_attempts = 0
+        user.locked_until = None
+
+    def _record_failed_attempt() -> None:
         rl.failed_logins_by_email.hit(email)
         rl.failed_logins_by_ip.hit(ip)
+        if user is not None and user.is_active:
+            user.failed_login_attempts = (user.failed_login_attempts or 0) + 1
+            if user.failed_login_attempts >= settings.account_lockout_attempts:
+                user.locked_until = now + timedelta(minutes=settings.account_lockout_minutes)
+                lock_actor = Actor(user.id, user.organization_id, user.email, user.name, user.role)
+                log(db, lock_actor, "account_locked", user, after={"attempts": user.failed_login_attempts})
+            db.commit()
+
+    if user is None or not user.is_active or not verify_password(user.password_hash, body.password):
+        _record_failed_attempt()
         raise HTTPException(401, "Invalid email or password")
+
+    if user.mfa_enabled:
+        if body.totp_code:
+            step = (
+                verify_totp(user.mfa_secret, body.totp_code, last_used_step=user.mfa_last_used_step)
+                if user.mfa_secret
+                else None
+            )
+            if step is None:
+                _record_failed_attempt()
+                raise HTTPException(401, "Invalid or already-used MFA code.")
+            user.mfa_last_used_step = step
+        elif body.recovery_code:
+            matched, remaining = consume_recovery_code(list(user.mfa_recovery_codes or []), body.recovery_code)
+            if not matched:
+                _record_failed_attempt()
+                raise HTTPException(401, "Invalid recovery code.")
+            user.mfa_recovery_codes = remaining
+        else:
+            db.commit()
+            raise HTTPException(
+                401,
+                {"mfa_required": True, "mfa_token": make_mfa_challenge_token(user)},
+                headers={"X-MFA-Required": "true"},
+            )
+
     rl.failed_logins_by_email.reset(email)
+    user.failed_login_attempts = 0
+    user.locked_until = None
+    user.last_login_at = now
+    _, token = create_user_session(db, user, request)
+    db.commit()
     response.set_cookie(
         COOKIE,
-        make_session_token(user),
+        token,
         httponly=True,
         samesite="lax",
         secure=settings.cookie_secure,
         max_age=settings.session_max_age_seconds,
     )
-    return MeOut(user_id=user.id, org_id=user.organization_id, email=user.email, name=user.name)
+    return MeOut(
+        user_id=user.id,
+        org_id=user.organization_id,
+        email=user.email,
+        name=user.name,
+        role=user.role,
+        mfa_enabled=user.mfa_enabled,
+        mfa_required=user.role in MFA_REQUIRED_ROLES,
+    )
 
 
 @router.post("/auth/logout", status_code=204)
@@ -59,16 +134,31 @@ def logout(request: Request, response: Response, db: Session = Depends(get_sessi
         actor = current_actor(request, db)
     except HTTPException:
         actor = None
-    if actor:
+    if actor and actor.user_id is not None:
         user = db.get(M.User, actor.user_id)
-        user.session_version += 1
-        db.commit()
+        if user is not None:
+            now = datetime.now(UTC)
+            db.execute(
+                update(M.UserSession)
+                .where(M.UserSession.user_id == user.id, M.UserSession.revoked_at.is_(None))
+                .values(revoked_at=now)
+            )
+            user.session_version += 1
+            db.commit()
     response.delete_cookie(COOKIE)
 
 
 @router.get("/auth/me", response_model=MeOut)
 def me(actor: Actor = Depends(current_actor)):
-    return MeOut(user_id=actor.user_id, org_id=actor.org_id, email=actor.email, name=actor.name)
+    return MeOut(
+        user_id=actor.user_id,
+        org_id=actor.org_id,
+        email=actor.email,
+        name=actor.name,
+        role=actor.role,
+        mfa_enabled=actor.mfa_enabled,
+        mfa_required=actor.role in MFA_REQUIRED_ROLES,
+    )
 
 
 # Properties ------------------------------------------------------------------
@@ -77,12 +167,12 @@ PROP_FIELDS = list(PropertyIn.model_fields)
 
 
 @router.get("/properties", response_model=list[PropertyOut])
-def list_properties(actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def list_properties(actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     return db.scalars(scoped(M.Property, actor).order_by(M.Property.name)).all()
 
 
 @router.post("/properties", response_model=PropertyOut, status_code=201)
-def create_property(body: PropertyIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def create_property(body: PropertyIn, actor: Actor = Depends(require_preparer), db: Session = Depends(get_session)):
     p = M.Property(organization_id=actor.org_id, **body.model_dump())
     db.add(p)
     db.flush()
@@ -92,13 +182,13 @@ def create_property(body: PropertyIn, actor: Actor = Depends(current_actor), db:
 
 
 @router.get("/properties/{pid}", response_model=PropertyOut)
-def get_property(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def get_property(pid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     return get_owned(db, M.Property, pid, actor)
 
 
 @router.put("/properties/{pid}", response_model=PropertyOut)
 def update_property(
-    pid: uuid.UUID, body: PropertyIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    pid: uuid.UUID, body: PropertyIn, actor: Actor = Depends(require_preparer), db: Session = Depends(get_session)
 ):
     p = get_owned(db, M.Property, pid, actor)
     before = snapshot(p, PROP_FIELDS)
@@ -113,7 +203,7 @@ def update_property(
 
 
 @router.get("/properties/{pid}/periods", response_model=list[PeriodOut])
-def list_periods(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def list_periods(pid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     get_owned(db, M.Property, pid, actor)
     return db.scalars(
         scoped(M.ReportingPeriod, actor)
@@ -124,7 +214,7 @@ def list_periods(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Sess
 
 @router.post("/properties/{pid}/periods", response_model=PeriodOut, status_code=201)
 def create_period(
-    pid: uuid.UUID, body: PeriodIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    pid: uuid.UUID, body: PeriodIn, actor: Actor = Depends(require_preparer), db: Session = Depends(get_session)
 ):
     get_owned(db, M.Property, pid, actor)
     if not (body.fiscal_year_start <= body.through_date <= body.fiscal_year_end):
@@ -150,7 +240,7 @@ def _check_rule(db, actor, pid, rule_id):
 
 
 @router.get("/properties/{pid}/tenants", response_model=list[TenantOut])
-def list_tenants(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def list_tenants(pid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     get_owned(db, M.Property, pid, actor)
     return db.scalars(
         scoped(M.Tenant, actor).where(M.Tenant.property_id == pid).order_by(M.Tenant.suite, M.Tenant.name)
@@ -159,7 +249,7 @@ def list_tenants(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Sess
 
 @router.post("/properties/{pid}/tenants", response_model=TenantOut, status_code=201)
 def create_tenant(
-    pid: uuid.UUID, body: TenantIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    pid: uuid.UUID, body: TenantIn, actor: Actor = Depends(require_preparer), db: Session = Depends(get_session)
 ):
     get_owned(db, M.Property, pid, actor)
     _check_rule(db, actor, pid, body.lease_rule_id)
@@ -173,7 +263,7 @@ def create_tenant(
 
 @router.put("/tenants/{tid}", response_model=TenantOut)
 def update_tenant(
-    tid: uuid.UUID, body: TenantIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    tid: uuid.UUID, body: TenantIn, actor: Actor = Depends(require_preparer), db: Session = Depends(get_session)
 ):
     t = get_owned(db, M.Tenant, tid, actor)
     _check_rule(db, actor, t.property_id, body.lease_rule_id)
@@ -186,7 +276,7 @@ def update_tenant(
 
 
 @router.delete("/tenants/{tid}", status_code=204)
-def delete_tenant(tid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def delete_tenant(tid: uuid.UUID, actor: Actor = Depends(require_preparer), db: Session = Depends(get_session)):
     """Only tenants with no billings and no audit history can be deleted (F-02)."""
     t = get_owned(db, M.Tenant, tid, actor)
     billings = db.scalar(select(func.count()).select_from(M.CamBilling).where(M.CamBilling.tenant_id == t.id))
@@ -206,7 +296,7 @@ def delete_tenant(tid: uuid.UUID, actor: Actor = Depends(current_actor), db: Ses
 
 
 @router.get("/properties/{pid}/categories", response_model=list[CategoryOut])
-def list_categories(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def list_categories(pid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     get_owned(db, M.Property, pid, actor)
     return db.scalars(
         scoped(M.ExpenseCategory, actor)
@@ -217,7 +307,7 @@ def list_categories(pid: uuid.UUID, actor: Actor = Depends(current_actor), db: S
 
 @router.post("/properties/{pid}/categories", response_model=CategoryOut, status_code=201)
 def create_category(
-    pid: uuid.UUID, body: CategoryIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)
+    pid: uuid.UUID, body: CategoryIn, actor: Actor = Depends(require_preparer), db: Session = Depends(get_session)
 ):
     get_owned(db, M.Property, pid, actor)
     exists = db.scalar(
@@ -243,7 +333,7 @@ def _severity_order(x: dict) -> tuple[int, str]:
 
 
 @router.get("/dashboard")
-def dashboard(actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def dashboard(actor: Actor = Depends(require_read), db: Session = Depends(get_session)):
     """Readiness per property with a fixed number of grouped queries (F-14)."""
     org = actor.org_id
     props = db.scalars(scoped(M.Property, actor).order_by(M.Property.name)).all()
@@ -423,7 +513,7 @@ _DECISION_TEXT = {
 def activity(
     limit: int = 30,
     property_id: uuid.UUID | None = None,
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_read),
     db: Session = Depends(get_session),
 ):
     """Recent events built only from stored records: audit runs, committed imports and reviewer

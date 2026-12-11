@@ -20,7 +20,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import models as M
-from ..auth import Actor, current_actor
+from ..auth import (
+    Actor,
+    enforce_four_eyes,
+    require_read,
+    require_reviewer,
+    require_workflow_editor,
+)
 from ..config import settings
 from ..db import SessionLocal, get_session
 from ..scoping import get_owned, idempotency_key, log, scoped
@@ -210,12 +216,12 @@ def _workflow_out(
 
 
 @router.get("/workflow-nodes")
-def list_nodes(actor: Actor = Depends(current_actor)) -> list[dict[str, Any]]:
+def list_nodes(actor: Actor = Depends(require_read)) -> list[dict[str, Any]]:
     return [s.public() for s in REGISTRY.values()]
 
 
 @router.get("/workflow-templates")
-def list_templates(db: Session = Depends(get_session), actor: Actor = Depends(current_actor)) -> list[dict[str, Any]]:
+def list_templates(db: Session = Depends(get_session), actor: Actor = Depends(require_read)) -> list[dict[str, Any]]:
     _sync_templates(db)
     out = []
     for t in db.scalars(select(M.WorkflowTemplate).order_by(M.WorkflowTemplate.name)):
@@ -250,7 +256,7 @@ def list_workflows(
     status: str | None = None,
     q: str | None = None,
     db: Session = Depends(get_session),
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_read),
 ) -> list[dict[str, Any]]:
     stmt = scoped(M.Workflow, actor)
     if category:
@@ -287,7 +293,7 @@ def list_workflows(
 
 @router.post("/workflows", status_code=201)
 def create_workflow(
-    body: WorkflowCreate, db: Session = Depends(get_session), actor: Actor = Depends(current_actor)
+    body: WorkflowCreate, db: Session = Depends(get_session), actor: Actor = Depends(require_workflow_editor)
 ) -> dict[str, Any]:
     if body.category not in CATEGORIES:
         raise HTTPException(422, f"Category must be one of {', '.join(CATEGORIES)}.")
@@ -323,7 +329,7 @@ def create_workflow(
 
 @router.get("/workflows/{wid}")
 def get_workflow(
-    wid: uuid.UUID, db: Session = Depends(get_session), actor: Actor = Depends(current_actor)
+    wid: uuid.UUID, db: Session = Depends(get_session), actor: Actor = Depends(require_read)
 ) -> dict[str, Any]:
     wf = get_owned(db, M.Workflow, wid, actor)
     v = _version(db, wf)
@@ -361,7 +367,10 @@ def get_workflow(
 
 @router.put("/workflows/{wid}")
 def update_workflow(
-    wid: uuid.UUID, body: WorkflowUpdate, db: Session = Depends(get_session), actor: Actor = Depends(current_actor)
+    wid: uuid.UUID,
+    body: WorkflowUpdate,
+    db: Session = Depends(get_session),
+    actor: Actor = Depends(require_workflow_editor),
 ) -> dict[str, Any]:
     wf = get_owned(db, M.Workflow, wid, actor)
     before = {"name": wf.name, "status": wf.status, "version": str(wf.current_version_id)}
@@ -391,13 +400,13 @@ def update_workflow(
 
 
 @router.post("/workflows/validate")
-def validate_definition(body: DefinitionIn, actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+def validate_definition(body: DefinitionIn, actor: Actor = Depends(require_workflow_editor)) -> dict[str, Any]:
     return {"errors": graph.validate(graph.normalize(body.model_dump()))}
 
 
 @router.get("/workflows/{wid}/versions/{number}")
 def get_version(
-    wid: uuid.UUID, number: int, db: Session = Depends(get_session), actor: Actor = Depends(current_actor)
+    wid: uuid.UUID, number: int, db: Session = Depends(get_session), actor: Actor = Depends(require_read)
 ) -> dict[str, Any]:
     wf = get_owned(db, M.Workflow, wid, actor)
     v = db.scalar(
@@ -419,7 +428,7 @@ def get_version(
 
 @router.post("/workflow-files", status_code=201)
 async def upload_file(
-    file: UploadFile = File(...), db: Session = Depends(get_session), actor: Actor = Depends(current_actor)
+    file: UploadFile = File(...), db: Session = Depends(get_session), actor: Actor = Depends(require_workflow_editor)
 ) -> dict[str, Any]:
     content = await file.read(settings.max_upload_bytes + 1)
     if len(content) > settings.max_upload_bytes:
@@ -464,7 +473,7 @@ def preview_file(
     sheet: str = "",
     header_row: int = Query(1, ge=1, le=100),
     db: Session = Depends(get_session),
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_read),
 ) -> dict[str, Any]:
     sf = get_owned(db, M.SourceFile, fid, actor)
     try:
@@ -486,7 +495,7 @@ def create_run(
     body: RunCreate,
     background: BackgroundTasks,
     db: Session = Depends(get_session),
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_workflow_editor),
     idem: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     wf = get_owned(db, M.Workflow, wid, actor)
@@ -522,7 +531,7 @@ def list_runs(
     status: str | None = None,
     limit: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_session),
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_read),
 ) -> list[dict[str, Any]]:
     stmt = scoped(M.WorkflowRun, actor)
     if workflow_id:
@@ -544,9 +553,7 @@ def list_runs(
 
 
 @router.get("/workflow-runs/{rid}")
-def get_run(
-    rid: uuid.UUID, db: Session = Depends(get_session), actor: Actor = Depends(current_actor)
-) -> dict[str, Any]:
+def get_run(rid: uuid.UUID, db: Session = Depends(get_session), actor: Actor = Depends(require_read)) -> dict[str, Any]:
     run = get_owned(db, M.WorkflowRun, rid, actor)
     db.refresh(run)
     wf = db.get(M.Workflow, run.workflow_id)
@@ -637,7 +644,7 @@ def step_data(
     offset: int = Query(0, ge=0),
     limit: int = Query(200, ge=1, le=1000),
     db: Session = Depends(get_session),
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_read),
 ) -> dict[str, Any]:
     run = get_owned(db, M.WorkflowRun, rid, actor)
     step = db.scalar(
@@ -667,7 +674,7 @@ def step_data(
 
 @router.post("/workflow-runs/{rid}/cancel")
 def cancel_run(
-    rid: uuid.UUID, db: Session = Depends(get_session), actor: Actor = Depends(current_actor)
+    rid: uuid.UUID, db: Session = Depends(get_session), actor: Actor = Depends(require_workflow_editor)
 ) -> dict[str, Any]:
     run = get_owned(db, M.WorkflowRun, rid, actor)
     try:
@@ -684,7 +691,7 @@ def retry_run(
     rid: uuid.UUID,
     background: BackgroundTasks,
     db: Session = Depends(get_session),
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_workflow_editor),
 ) -> dict[str, Any]:
     """Run the same version again with the same input files. Workflows never write financial
     records, so a retry can only produce a new set of run artifacts."""
@@ -711,9 +718,13 @@ def decide_approval(
     body: Decision,
     background: BackgroundTasks,
     db: Session = Depends(get_session),
-    actor: Actor = Depends(current_actor),
+    actor: Actor = Depends(require_reviewer),
 ) -> dict[str, Any]:
     approval = get_owned(db, M.WorkflowApproval, aid, actor)
+    if body.decision == "approve":
+        wf_run = db.get(M.WorkflowRun, approval.run_id)
+        if wf_run is not None:
+            enforce_four_eyes(wf_run.created_by, actor, "workflow run")
     try:
         run = engine.decide(db, approval, actor.user_id, body.decision, body.note.strip())
     except NodeError as e:
@@ -727,7 +738,7 @@ def decide_approval(
 
 @router.get("/workflow-artifacts/{aid}/download")
 def download_artifact(
-    aid: uuid.UUID, db: Session = Depends(get_session), actor: Actor = Depends(current_actor)
+    aid: uuid.UUID, db: Session = Depends(get_session), actor: Actor = Depends(require_read)
 ) -> Response:
     art = get_owned(db, M.WorkflowArtifact, aid, actor)
     if art.kind != "output":

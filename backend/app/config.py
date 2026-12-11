@@ -25,6 +25,31 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     log_level: str = "INFO"
 
+    # Stage 1: Identity & Access
+    enforce_mfa_for_admins: bool | None = None
+    account_lockout_attempts: int = 5
+    account_lockout_minutes: int = 15
+    password_reset_ttl_minutes: int = 30
+    invitation_ttl_days: int = 7
+    app_base_url: str = "http://localhost:3000"
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = "no-reply@veyra.local"
+    smtp_use_tls: bool = True
+
+    @property
+    def mfa_enforced_for_admins(self) -> bool:
+        return bool(self.enforce_mfa_for_admins)
+
+    @property
+    def google_oidc_enabled(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret and self.google_redirect_uri)
+
     @field_validator("database_url")
     @classmethod
     def _use_psycopg_driver(cls, v: str) -> str:
