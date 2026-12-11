@@ -145,12 +145,44 @@ def auth_providers() -> dict[str, bool]:
 
 @router.post("/auth/mfa/challenge", response_model=MeOut)
 def mfa_challenge(body: MfaChallengeIn, request: Request, response: Response, db: Session = Depends(get_session)):
+    ip = rl.client_ip(request)
+    if (ip_wait := rl.failed_logins_by_ip.retry_after(ip)) > 0:
+        raise HTTPException(429, "Too many failed sign-in attempts. Try again later.", headers={"Retry-After": str(ip_wait)})
     uid, sv = load_mfa_challenge_token(body.mfa_token)
-    user = db.get(M.User, uid)
+    user = db.scalar(select(M.User).where(M.User.id == uid).with_for_update())
     if user is None or not user.is_active or user.session_version != sv or not user.mfa_enabled:
         raise HTTPException(401, "MFA challenge expired. Sign in again.")
-    method = _verify_user_mfa_factor(user, body.totp_code, body.recovery_code)
-    user.last_login_at = datetime.now(UTC)
+    now = datetime.now(UTC)
+    if (email_wait := rl.failed_logins_by_email.retry_after(user.email)) > 0:
+        raise HTTPException(
+            429,
+            "Too many failed sign-in attempts. Try again later.",
+            headers={"Retry-After": str(email_wait)},
+        )
+    if user.locked_until is not None:
+        if user.locked_until > now:
+            lock_wait = max(1, int((user.locked_until - now).total_seconds()))
+            raise HTTPException(
+                429,
+                "Account is temporarily locked due to too many failed sign-in attempts. Try again later.",
+                headers={"Retry-After": str(lock_wait)},
+            )
+        user.failed_login_attempts = 0
+        user.locked_until = None
+    try:
+        method = _verify_user_mfa_factor(user, body.totp_code, body.recovery_code)
+    except HTTPException:
+        rl.failed_logins_by_email.hit(user.email)
+        rl.failed_logins_by_ip.hit(ip)
+        user.failed_login_attempts = (user.failed_login_attempts or 0) + 1
+        if user.failed_login_attempts >= settings.account_lockout_attempts:
+            user.locked_until = now + timedelta(minutes=settings.account_lockout_minutes)
+            lock_actor = Actor(user.id, user.organization_id, user.email, user.name, user.role)
+            log(db, lock_actor, "account_locked", user, after={"attempts": user.failed_login_attempts, "source": "mfa"})
+        db.commit()
+        raise
+    rl.failed_logins_by_email.reset(user.email)
+    user.last_login_at = now
     user.failed_login_attempts = 0
     user.locked_until = None
     _, token = create_user_session(db, user, request)

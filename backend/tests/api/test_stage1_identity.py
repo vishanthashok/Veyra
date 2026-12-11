@@ -230,6 +230,24 @@ def test_persistent_account_lockout_and_admin_unlock(client, user_factory):
         assert locked.status_code == 429
         assert "Retry-After" in locked.headers
 
+        # Once lockout expires, a single typo must not immediately re-lock the account.
+        with SessionLocal() as db:
+            row = db.scalar(select(M.User).where(M.User.email == em))
+            assert row is not None
+            row.locked_until = datetime.now(UTC) - timedelta(seconds=1)
+            db.commit()
+        from app.core import ratelimit as rl
+
+        rl.failed_logins_by_email.reset(em)
+        rl.failed_logins_by_ip.reset("testclient")
+        assert c.post("/api/v1/auth/login", json={"email": em, "password": "WrongPassword999"}).status_code == 401
+        assert c.post("/api/v1/auth/login", json={"email": em, "password": pw}).status_code == 200
+
+        # Lock again and verify owner unlock clears it.
+        for _ in range(settings.account_lockout_attempts):
+            assert c.post("/api/v1/auth/login", json={"email": em, "password": "WrongPassword999"}).status_code == 401
+        assert c.post("/api/v1/auth/login", json={"email": em, "password": pw}).status_code == 429
+
         # Find user ID and unlock via org owner.
         users = client.get("/api/v1/users").json()
         uid = next(u["id"] for u in users if u["email"] == em)

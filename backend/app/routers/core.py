@@ -49,15 +49,20 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
             429, "Too many failed sign-in attempts. Try again later.", headers={"Retry-After": str(wait)}
         )
     now = datetime.now(UTC)
-    user = db.scalar(select(M.User).where(M.User.email == email))
-    if user is not None and user.locked_until is not None and user.locked_until > now:
-        lock_wait = max(1, int((user.locked_until - now).total_seconds()))
-        raise HTTPException(
-            429,
-            "Account is temporarily locked due to too many failed sign-in attempts. Try again later.",
-            headers={"Retry-After": str(lock_wait)},
-        )
-    if user is None or not user.is_active or not verify_password(user.password_hash, body.password):
+    user = db.scalar(select(M.User).where(M.User.email == email).with_for_update())
+    if user is not None and user.locked_until is not None:
+        if user.locked_until > now:
+            lock_wait = max(1, int((user.locked_until - now).total_seconds()))
+            raise HTTPException(
+                429,
+                "Account is temporarily locked due to too many failed sign-in attempts. Try again later.",
+                headers={"Retry-After": str(lock_wait)},
+            )
+        # Lockout expired: reset stale failure counter so a single typo does not immediately re-lock.
+        user.failed_login_attempts = 0
+        user.locked_until = None
+
+    def _record_failed_attempt() -> None:
         rl.failed_logins_by_email.hit(email)
         rl.failed_logins_by_ip.hit(ip)
         if user is not None and user.is_active:
@@ -67,6 +72,9 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
                 lock_actor = Actor(user.id, user.organization_id, user.email, user.name, user.role)
                 log(db, lock_actor, "account_locked", user, after={"attempts": user.failed_login_attempts})
             db.commit()
+
+    if user is None or not user.is_active or not verify_password(user.password_hash, body.password):
+        _record_failed_attempt()
         raise HTTPException(401, "Invalid email or password")
 
     if user.mfa_enabled:
@@ -77,14 +85,17 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
                 else None
             )
             if step is None:
+                _record_failed_attempt()
                 raise HTTPException(401, "Invalid or already-used MFA code.")
             user.mfa_last_used_step = step
         elif body.recovery_code:
             matched, remaining = consume_recovery_code(list(user.mfa_recovery_codes or []), body.recovery_code)
             if not matched:
+                _record_failed_attempt()
                 raise HTTPException(401, "Invalid recovery code.")
             user.mfa_recovery_codes = remaining
         else:
+            db.commit()
             raise HTTPException(
                 401,
                 {"mfa_required": True, "mfa_token": make_mfa_challenge_token(user)},
