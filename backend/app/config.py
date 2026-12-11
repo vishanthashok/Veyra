@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     google_client_id: str = ""
     google_client_secret: str = ""
     google_redirect_uri: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = "no-reply@veyra.local"
+    smtp_use_tls: bool = True
 
     @property
     def mfa_enforced_for_admins(self) -> bool:
