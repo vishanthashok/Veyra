@@ -153,9 +153,7 @@ def validate(
 
 
 def _lock_batch(db: Session, bid: uuid.UUID, actor: Actor) -> M.ImportBatch:
-    batch = db.scalar(
-        scoped(M.ImportBatch, actor).where(M.ImportBatch.id == bid).with_for_update()
-    )
+    batch = db.scalar(scoped(M.ImportBatch, actor).where(M.ImportBatch.id == bid).with_for_update())
     if batch is None:
         raise HTTPException(404, "ImportBatch not found")
     return batch
