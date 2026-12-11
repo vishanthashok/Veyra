@@ -166,6 +166,8 @@ def mfa_setup(actor: Actor = Depends(current_actor), db: Session = Depends(get_s
     uid = _require_human(actor)
     user = db.get(M.User, uid)
     assert user is not None
+    if user.mfa_enabled:
+        raise HTTPException(409, "MFA is already enabled on this account.")
     secret = generate_totp_secret()
     user.mfa_secret_pending = secret
     db.commit()
@@ -173,10 +175,18 @@ def mfa_setup(actor: Actor = Depends(current_actor), db: Session = Depends(get_s
 
 
 @router.post("/auth/mfa/verify", response_model=MfaVerifyOut)
-def mfa_verify(body: MfaVerifyIn, actor: Actor = Depends(current_actor), db: Session = Depends(get_session)):
+def mfa_verify(
+    body: MfaVerifyIn,
+    request: Request,
+    response: Response,
+    actor: Actor = Depends(current_actor),
+    db: Session = Depends(get_session),
+):
     uid = _require_human(actor)
-    user = db.get(M.User, uid)
+    user = db.scalar(select(M.User).where(M.User.id == uid).with_for_update())
     assert user is not None
+    if user.mfa_enabled:
+        raise HTTPException(409, "MFA is already enabled on this account.")
     if not user.mfa_secret_pending:
         raise HTTPException(400, "No pending MFA setup. Call /auth/mfa/setup first.")
     step = verify_totp(user.mfa_secret_pending, body.code)
@@ -188,8 +198,12 @@ def mfa_verify(body: MfaVerifyIn, actor: Actor = Depends(current_actor), db: Ses
     user.mfa_enabled = True
     user.mfa_recovery_codes = hashed_codes
     user.mfa_last_used_step = step
+    # Revoke all pre-enrollment password-only sessions and issue a fresh MFA-verified session.
+    _revoke_all_user_sessions(db, user)
+    _, token = create_user_session(db, user, request)
     log(db, actor, "mfa_enable", user, after={"mfa_enabled": True})
     db.commit()
+    _set_session_cookie(response, token)
     return MfaVerifyOut(mfa_enabled=True, recovery_codes=plain_codes)
 
 

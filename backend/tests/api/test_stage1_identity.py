@@ -245,20 +245,31 @@ def test_persistent_account_lockout_and_admin_unlock(client, user_factory):
 
 
 def test_mfa_totp_enrollment_challenge_recovery_and_enforcement(client, user_factory, monkeypatch):
-    # 1. Owner enrolls in MFA.
-    setup = client.post("/api/v1/auth/mfa/setup").json()
-    secret = setup["secret"]
-    assert setup["otpauth_uri"].startswith("otpauth://totp/")
+    # 1. Owner enrolls in MFA. A second pre-enrollment password-only session must be revoked on verify.
+    with TestClient(app) as c_old_pw_session:
+        assert (
+            c_old_pw_session.post("/api/v1/auth/login", json={"email": client.creds[0], "password": client.creds[1]}).status_code
+            == 200
+        )
+        setup = client.post("/api/v1/auth/mfa/setup").json()
+        secret = setup["secret"]
+        assert setup["otpauth_uri"].startswith("otpauth://totp/")
 
-    # Invalid code fails verification.
-    assert client.post("/api/v1/auth/mfa/verify", json={"code": "000000"}).status_code == 400
+        # Invalid code fails verification.
+        assert client.post("/api/v1/auth/mfa/verify", json={"code": "000000"}).status_code == 400
 
-    now = int(time.time())
-    code = generate_totp(secret, now)
-    verified = client.post("/api/v1/auth/mfa/verify", json={"code": code})
-    assert verified.status_code == 200
-    recovery_codes = verified.json()["recovery_codes"]
-    assert len(recovery_codes) == 10
+        now = int(time.time())
+        code = generate_totp(secret, now)
+        verified = client.post("/api/v1/auth/mfa/verify", json={"code": code})
+        assert verified.status_code == 200
+        recovery_codes = verified.json()["recovery_codes"]
+        assert len(recovery_codes) == 10
+
+        # Pre-enrollment password-only session is revoked immediately.
+        assert c_old_pw_session.get("/api/v1/auth/me").status_code == 401
+
+    # Already-enrolled MFA cannot be silently overwritten via /auth/mfa/setup.
+    assert client.post("/api/v1/auth/mfa/setup").status_code == 409
 
     # Owner cannot disable MFA (required for owner/admin).
     assert (
