@@ -68,16 +68,21 @@ def make_download_token(
     filename: str,
     content_type: str,
     expected_sha256: str,
+    *,
+    entity_type: str | None = None,
+    entity_id: uuid.UUID | None = None,
 ) -> str:
-    return _download_signer().dumps(
-        {
-            "org": str(org_id),
-            "key": storage_key,
-            "fn": safe_filename(filename),
-            "ct": content_type or "application/octet-stream",
-            "sha": expected_sha256,
-        }
-    )
+    payload: dict[str, str] = {
+        "org": str(org_id),
+        "key": storage_key,
+        "fn": safe_filename(filename),
+        "ct": content_type or "application/octet-stream",
+        "sha": expected_sha256,
+    }
+    if entity_type and entity_id is not None:
+        payload["et"] = entity_type
+        payload["eid"] = str(entity_id)
+    return _download_signer().dumps(payload)
 
 
 def load_download_token(token: str, max_age: int | None = None) -> dict[str, str]:
@@ -88,7 +93,11 @@ def load_download_token(token: str, max_age: int | None = None) -> dict[str, str
         raise HTTPException(401, "Download link is invalid or expired.") from exc
     if not isinstance(data, dict) or not {"org", "key", "fn", "ct", "sha"}.issubset(data):
         raise HTTPException(401, "Download link is invalid.")
-    return {k: str(data[k]) for k in ("org", "key", "fn", "ct", "sha")}
+    out = {k: str(data[k]) for k in ("org", "key", "fn", "ct", "sha")}
+    if "et" in data and "eid" in data:
+        out["et"] = str(data["et"])
+        out["eid"] = str(data["eid"])
+    return out
 
 
 class ObjectStore(Protocol):
@@ -105,6 +114,8 @@ class ObjectStore(Protocol):
         content_type: str,
         expected_sha256: str,
         ttl_seconds: int,
+        entity_type: str | None = None,
+        entity_id: uuid.UUID | None = None,
     ) -> str: ...
 
 
@@ -165,8 +176,18 @@ class LocalObjectStore:
         content_type: str,
         expected_sha256: str,
         ttl_seconds: int,
+        entity_type: str | None = None,
+        entity_id: uuid.UUID | None = None,
     ) -> str:
-        tok = make_download_token(org_id, key, filename, content_type, expected_sha256)
+        tok = make_download_token(
+            org_id,
+            key,
+            filename,
+            content_type,
+            expected_sha256,
+            entity_type=entity_type,
+            entity_id=entity_id,
+        )
         return f"/api/v1/storage/download?token={quote(tok, safe='')}"
 
 
@@ -306,7 +327,10 @@ class S3ObjectStore:
         content_type: str,
         expected_sha256: str,
         ttl_seconds: int,
+        entity_type: str | None = None,
+        entity_id: uuid.UUID | None = None,
     ) -> str:
+        _ = (org_id, expected_sha256, entity_type, entity_id)
         now = datetime.now(UTC)
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
@@ -408,6 +432,8 @@ def signed_download_url(
     content_type: str,
     expected_sha256: str,
     ttl_seconds: int | None = None,
+    entity_type: str | None = None,
+    entity_id: uuid.UUID | None = None,
 ) -> tuple[str, datetime]:
     ttl = ttl_seconds if ttl_seconds is not None else settings.signed_url_ttl_seconds
     url = get_store().presign_get(
@@ -417,5 +443,7 @@ def signed_download_url(
         content_type=content_type,
         expected_sha256=expected_sha256,
         ttl_seconds=ttl,
+        entity_type=entity_type,
+        entity_id=entity_id,
     )
     return url, datetime.now(UTC) + timedelta(seconds=ttl)

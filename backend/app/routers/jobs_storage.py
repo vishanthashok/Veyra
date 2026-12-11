@@ -146,6 +146,8 @@ def artifact_download_url(
         filename=art.name,
         content_type=art.content_type,
         expected_sha256=art.sha256,
+        entity_type="workflow_artifact",
+        entity_id=art.id,
     )
     return {
         "url": url,
@@ -178,6 +180,8 @@ def source_file_download_url(
         filename=sf.filename,
         content_type=sf.content_type or "application/octet-stream",
         expected_sha256=sf.sha256,
+        entity_type="source_file",
+        entity_id=sf.id,
     )
     return {
         "url": url,
@@ -190,12 +194,31 @@ def source_file_download_url(
 
 
 @router.get("/storage/download")
-def download_signed_object(token: str = Query(..., min_length=1)) -> Response:
+def download_signed_object(
+    token: str = Query(..., min_length=1),
+    db: Session = Depends(get_session),
+) -> Response:
     """Serve a short-lived signed download token (used by LocalObjectStore)."""
     claims = storage.load_download_token(token)
     expected_prefix = f"orgs/{claims['org']}/sha256/"
     if not claims["key"].startswith(expected_prefix):
         raise HTTPException(403, "Invalid storage key scope.")
+    et = claims.get("et")
+    eid = claims.get("eid")
+    if et and eid:
+        try:
+            entity_uuid = uuid.UUID(eid)
+            org_uuid = uuid.UUID(claims["org"])
+        except ValueError as exc:
+            raise HTTPException(401, "Download link is invalid.") from exc
+        model = {"source_file": M.SourceFile, "workflow_artifact": M.WorkflowArtifact}.get(et)
+        if model is None:
+            raise HTTPException(401, "Download link is invalid.")
+        row = db.get(model, entity_uuid)
+        if row is None or row.organization_id != org_uuid:
+            raise HTTPException(404, "File not found.")
+        if row.purged_at is not None:
+            raise HTTPException(410, "This file was purged under the organization's retention policy.")
     try:
         data = storage.get_store().get_bytes(claims["key"], expected_sha256=claims["sha"])
     except storage.StorageIntegrityError as exc:
