@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from .. import models as M
-from ..auth import Actor, require_admin, require_preparer, require_read
+from ..auth import ADMIN_ROLES, Actor, require_admin, require_preparer, require_read
 from ..config import settings
 from ..db import SessionLocal, get_session
 from ..scoping import get_owned, log, scoped
@@ -86,6 +86,20 @@ def get_job(jid: uuid.UUID, actor: Actor = Depends(require_read), db: Session = 
     return _job_out(job)
 
 
+def _enforce_job_retry_permission(actor: Actor, job_type: str) -> None:
+    """Enforce the original action's role and API key scope before retrying a job."""
+    if job_type == "retention_purge":
+        if actor.is_api_key or actor.role not in ADMIN_ROLES:
+            raise HTTPException(403, "Only organization administrators can retry retention purge jobs.")
+        return
+    required_scope = {
+        "import_commit": "imports",
+        "workflow_run": "workflows",
+    }.get(job_type)
+    if required_scope and actor.is_api_key and not ({"*", required_scope} & set(actor.scopes)):
+        raise HTTPException(403, f"API key lacks required scope '{required_scope}' to retry {job_type} jobs.")
+
+
 @router.post("/jobs/{jid}/retry")
 def retry_job(
     jid: uuid.UUID,
@@ -94,6 +108,7 @@ def retry_job(
     db: Session = Depends(get_session),
 ) -> dict[str, Any]:
     job = get_owned(db, M.BackgroundJob, jid, actor)
+    _enforce_job_retry_permission(actor, job.job_type)
     if job.status not in ("dead_letter", "failed"):
         raise HTTPException(409, "Only dead-lettered or failed jobs can be retried.")
     job = job_svc.retry_dead_letter_job(db, job)
