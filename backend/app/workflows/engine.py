@@ -299,35 +299,32 @@ def _execute(db: Session, run: M.WorkflowRun) -> None:
         step.logs = logs + result.logs
         step.issues = [{**i, "step": node["label"], "node": key} for i in result.issues]
         step.outputs = {port: t.preview() for port, t in result.outputs.items()}
+        pending_blobs: list[tuple[str, str, str, bytes, str, str]] = []
         for port, t in result.outputs.items():
             cache[(key, port)] = t
             data = t.to_json_bytes()
-            digest, skey = storage.store_blob(run.organization_id, data, content_type="application/json+gzip", db=db)
-            db.add(
-                M.WorkflowArtifact(
-                    organization_id=run.organization_id,
-                    run_id=run.id,
-                    step_run_id=step.id,
-                    kind="step_data",
-                    name=port,
-                    content_type="application/json+gzip",
-                    size_bytes=len(data),
-                    sha256=digest,
-                    storage_key=skey,
-                    content=None,
-                )
-            )
+            digest = storage.compute_sha256(data)
+            skey = storage.object_key(run.organization_id, digest)
+            pending_blobs.append(("step_data", port, "application/json+gzip", data, digest, skey))
         for a in result.artifacts:
-            digest, skey = storage.store_blob(run.organization_id, a.content, content_type=a.content_type, db=db)
+            digest = storage.compute_sha256(a.content)
+            skey = storage.object_key(run.organization_id, digest)
+            pending_blobs.append(("output", a.name, a.content_type, a.content, digest, skey))
+        # Acquire storage-key advisory locks in deterministic sorted order to prevent deadlocks
+        # when concurrent runs persist identical blobs in opposite orders.
+        for skey in sorted({item[5] for item in pending_blobs}):
+            storage.lock_storage_key(db, skey)
+        for kind, name, content_type, data, digest, skey in pending_blobs:
+            storage.store_blob(run.organization_id, data, content_type=content_type)
             db.add(
                 M.WorkflowArtifact(
                     organization_id=run.organization_id,
                     run_id=run.id,
                     step_run_id=step.id,
-                    kind="output",
-                    name=a.name,
-                    content_type=a.content_type,
-                    size_bytes=len(a.content),
+                    kind=kind,
+                    name=name,
+                    content_type=content_type,
+                    size_bytes=len(data),
                     sha256=digest,
                     storage_key=skey,
                     content=None,
