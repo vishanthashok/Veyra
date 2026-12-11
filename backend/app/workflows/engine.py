@@ -22,7 +22,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from .. import models as M
@@ -100,38 +100,54 @@ def create_run(
 
 
 def execute(session_factory: Any, run_id: uuid.UUID) -> None:
-    """Run (or resume) a queued run to completion, failure, cancellation or the next approval gate."""
+    """Run (or resume) a queued run to completion, failure, cancellation or the next approval gate.
+
+    Holds a Postgres session advisory lock on a dedicated connection for the duration of the run
+    so a lease-expired retry can never overlap with a still-running worker attempt.
+    """
+    lock_id = int.from_bytes(run_id.bytes[:8], "big", signed=True)
     with session_factory() as db:
-        claimed = db.execute(
-            update(M.WorkflowRun)
-            .where(M.WorkflowRun.id == run_id, M.WorkflowRun.status == "queued")
-            .values(status="running", started_at=M.WorkflowRun.started_at)
-            .returning(M.WorkflowRun.id)
-        ).first()
-        db.commit()
-        if not claimed:
-            return  # already running, finished, or waiting
-        run = db.get(M.WorkflowRun, run_id)
-        assert run is not None
-        if run.started_at is None:
-            run.started_at = _now()
-            db.commit()
-        try:
-            _execute(db, run)
-        except Exception:
-            logger.exception("workflow run crashed", extra={"run_id": str(run_id)})
-            db.rollback()
-            run = db.get(M.WorkflowRun, run_id)
-            if run is not None and run.status not in TERMINAL:
-                run.status = "failed"
-                run.error = (
-                    "The run stopped unexpectedly. Retry it; if it fails again, contact support with the run ID."
-                )
-                run.finished_at = _now()
-                for s in db.scalars(select(M.WorkflowStepRun).where(M.WorkflowStepRun.run_id == run_id)):
-                    if s.status in ("pending", "running"):
-                        s.status = "skipped" if s.status == "pending" else "failed"
+        bind = db.get_bind()
+        with bind.connect() as lock_conn:
+            acquired = bool(
+                lock_conn.execute(text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": lock_id}).scalar()
+            )
+            if not acquired:
+                raise RuntimeError(f"WorkflowRun {run_id} is still actively locked by another worker.")
+            try:
+                claimed = db.execute(
+                    update(M.WorkflowRun)
+                    .where(M.WorkflowRun.id == run_id, M.WorkflowRun.status == "queued")
+                    .values(status="running", started_at=M.WorkflowRun.started_at)
+                    .returning(M.WorkflowRun.id)
+                ).first()
                 db.commit()
+                if not claimed:
+                    return  # already running, finished, or waiting
+                run = db.get(M.WorkflowRun, run_id)
+                assert run is not None
+                if run.started_at is None:
+                    run.started_at = _now()
+                    db.commit()
+                try:
+                    _execute(db, run)
+                except Exception:
+                    logger.exception("workflow run crashed", extra={"run_id": str(run_id)})
+                    db.rollback()
+                    run = db.get(M.WorkflowRun, run_id)
+                    if run is not None and run.status not in TERMINAL:
+                        run.status = "failed"
+                        run.error = (
+                            "The run stopped unexpectedly. Retry it; if it fails again, contact support with the run ID."
+                        )
+                        run.finished_at = _now()
+                        for s in db.scalars(select(M.WorkflowStepRun).where(M.WorkflowStepRun.run_id == run_id)):
+                            if s.status in ("pending", "running"):
+                                s.status = "skipped" if s.status == "pending" else "failed"
+                        db.commit()
+            finally:
+                lock_conn.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id})
+                lock_conn.commit()
 
 
 def _load_output(db: Session, step: M.WorkflowStepRun, port: str) -> Table:
