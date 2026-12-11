@@ -149,6 +149,15 @@ def validate(
     return CommitOut(batch=out, warnings=result["warnings"], dry_run=True)
 
 
+def _lock_batch(db: Session, bid: uuid.UUID, actor: Actor) -> M.ImportBatch:
+    batch = db.scalar(
+        scoped(M.ImportBatch, actor).where(M.ImportBatch.id == bid).with_for_update()
+    )
+    if batch is None:
+        raise HTTPException(404, "ImportBatch not found")
+    return batch
+
+
 @router.post("/imports/{bid}/commit", response_model=CommitOut)
 def commit(
     bid: uuid.UUID,
@@ -157,7 +166,7 @@ def commit(
     actor: Actor = Depends(require_importer),
     db: Session = Depends(get_session),
 ):
-    batch = get_owned(db, M.ImportBatch, bid, actor)
+    batch = _lock_batch(db, bid, actor)
     if batch.status == "committed":
         raise HTTPException(409, "This import was already committed.")
     sf = db.get(M.SourceFile, batch.source_file_id)
@@ -191,6 +200,7 @@ def commit(
 
 def commit_batch_in_db(db: Session, actor: Actor, batch: M.ImportBatch, body: CommitIn) -> ImportOut:
     """Commit an uploaded ImportBatch atomically (shared by sync endpoint and async worker)."""
+    batch = _lock_batch(db, batch.id, actor)
     if batch.status == "committed":
         raise HTTPException(409, "This import was already committed.")
     sf = db.get(M.SourceFile, batch.source_file_id)
