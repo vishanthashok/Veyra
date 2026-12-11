@@ -3,7 +3,10 @@
   "description": "CAM pre-close audit and reconciliation readiness. Synthetic demo data only.",
   "repository": "https://github.com/vishanthashok/Veyra",
   "stack": "container",
-  "formation": { "web": { "quantity": 1, "size": "eco" } },
+  "formation": {
+    "web": { "quantity": 1, "size": "eco" },
+    "worker": { "quantity": 1, "size": "eco" }
+  },
   "addons": [{ "plan": "heroku-postgresql:essential-0" }],
   "env": {
     "VEYRA_ENV": { "value": "production" },
