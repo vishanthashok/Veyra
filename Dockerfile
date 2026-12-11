@@ -25,7 +25,7 @@ COPY --from=web /web/.next/standalone /app/web
 COPY --from=web /web/.next/static /app/web/.next/static
 COPY --from=web /web/public /app/web/public
 COPY deploy/start.sh deploy/worker.sh deploy/release.sh /app/
-RUN chmod +x /app/start.sh /app/worker.sh /app/release.sh && useradd --create-home veyra
+RUN chmod +x /app/start.sh /app/worker.sh /app/release.sh && useradd --create-home veyra && mkdir -p /app/backend/.veyra_storage && chown -R veyra:veyra /app/backend/.veyra_storage
 USER veyra
 ENV PATH="/app/backend/.venv/bin:$PATH" PYTHONUNBUFFERED=1 NODE_ENV=production VEYRA_ENV=production
 CMD ["/app/start.sh"]
