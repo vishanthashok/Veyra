@@ -26,6 +26,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .. import models as M
+from ..services import storage
 from . import graph
 from .nodes import REGISTRY, Context, NodeResult
 from .table import NodeError, Table
@@ -143,7 +144,7 @@ def _load_output(db: Session, step: M.WorkflowStepRun, port: str) -> Table:
     )
     if art is None:
         raise NodeError(f"Output {port!r} of {step.label!r} is not available.")
-    return Table.from_json_bytes(art.content)
+    return Table.from_json_bytes(storage.read_artifact(art))
 
 
 def _execute(db: Session, run: M.WorkflowRun) -> None:
@@ -284,6 +285,7 @@ def _execute(db: Session, run: M.WorkflowRun) -> None:
         for port, t in result.outputs.items():
             cache[(key, port)] = t
             data = t.to_json_bytes()
+            digest, skey = storage.store_blob(run.organization_id, data, content_type="application/json+gzip")
             db.add(
                 M.WorkflowArtifact(
                     organization_id=run.organization_id,
@@ -293,11 +295,13 @@ def _execute(db: Session, run: M.WorkflowRun) -> None:
                     name=port,
                     content_type="application/json+gzip",
                     size_bytes=len(data),
-                    sha256=_sha(data),
-                    content=data,
+                    sha256=digest,
+                    storage_key=skey,
+                    content=None,
                 )
             )
         for a in result.artifacts:
+            digest, skey = storage.store_blob(run.organization_id, a.content, content_type=a.content_type)
             db.add(
                 M.WorkflowArtifact(
                     organization_id=run.organization_id,
@@ -307,8 +311,9 @@ def _execute(db: Session, run: M.WorkflowRun) -> None:
                     name=a.name,
                     content_type=a.content_type,
                     size_bytes=len(a.content),
-                    sha256=_sha(a.content),
-                    content=a.content,
+                    sha256=digest,
+                    storage_key=skey,
+                    content=None,
                 )
             )
         step.status = "completed"

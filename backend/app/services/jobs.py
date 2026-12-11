@@ -352,25 +352,13 @@ def _handle_report_generate(session_factory: Any, job: M.BackgroundJob) -> dict[
         run = db.get(M.AuditRun, run_id)
         if run is None or run.organization_id != job.organization_id:
             raise ValueError("AuditRun not found")
-        prop = db.get(M.Property, run.property_id)
-        period = db.get(M.ReconciliationPeriod, run.period_id)
-        assert prop is not None and period is not None
-        tenants = {
-            t.id: t for t in db.scalars(select(M.Tenant).where(M.Tenant.property_id == run.property_id))
-        }
-        categories = {
-            c.code: c for c in db.scalars(select(M.ExpenseCategory).where(M.ExpenseCategory.property_id == run.property_id))
-        }
-        mappings = {
-            m.gl_account: m for m in db.scalars(select(M.GLMapping).where(M.GLMapping.property_id == run.property_id))
-        }
-        txns = list(db.scalars(select(M.GLTransaction).where(M.GLTransaction.property_id == run.property_id)))
-        excs = list(db.scalars(select(M.AuditException).where(M.AuditException.audit_run_id == run.id)))
-        fn = R.GENERATORS.get(kind)
-        if fn is None:
+        if kind not in R.KINDS:
             raise ValueError(f"Unknown report kind: {kind}")
-        data = fn(prop, period, run, tenants, categories, mappings, txns, excs)
-        filename = f"{prop.name.lower().replace(' ', '_')}_{kind}_PROVISIONAL.xlsx"
+        if not run.snapshot:
+            raise ValueError("This run predates audit snapshots and cannot produce a report.")
+        data = R.build(kind, R.load_context(db, run))
+        safe = "".join(ch if ch.isalnum() else "_" for ch in run.snapshot["property"]["name"])[:60]
+        filename = f"{safe}_{kind}_{run.created_at:%Y%m%d}_PROVISIONAL.xlsx"
         ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         digest, key = storage.store_blob(job.organization_id, data, content_type=ctype)
         return {

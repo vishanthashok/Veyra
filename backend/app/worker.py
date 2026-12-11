@@ -13,7 +13,7 @@ import signal
 import time
 
 from .config import settings
-from .core.logging import configure_logging
+from .core import middleware
 from .db import SessionLocal
 from .services import jobs as job_svc
 from .services import retention
@@ -22,7 +22,7 @@ logger = logging.getLogger("veyra.worker")
 
 
 def run_worker(*, once: bool = False, worker_id: str | None = None) -> int:
-    configure_logging()
+    middleware.configure_logging(settings.log_level)
     settings.validate_for_runtime()
     wid = worker_id or job_svc.default_worker_id()
     stopping = False

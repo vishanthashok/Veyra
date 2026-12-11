@@ -9,7 +9,7 @@ import io
 import logging
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -21,6 +21,8 @@ from ..db import SessionLocal, get_session
 from ..schemas import CommitIn, CommitOut, ImportOut, ImportPreview
 from ..scoping import get_owned, idempotency_key, log, scoped
 from ..services import imports as I
+from ..services import jobs as job_svc
+from ..services import storage
 
 router = APIRouter()
 logger = logging.getLogger("veyra.imports")
@@ -76,7 +78,8 @@ async def upload(
         prior = db.scalar(scoped(M.ImportBatch, actor).where(M.ImportBatch.idempotency_key == key))
         if prior:
             sf = db.get(M.SourceFile, prior.source_file_id)
-            return _preview(db, prior, I.read_table(I.sniff_kind(sf.filename, sf.content), sf.content), [])
+            raw = storage.read_source_file(sf)
+            return _preview(db, prior, I.read_table(I.sniff_kind(sf.filename, raw), raw), [])
     if kind not in I.FIELDS:
         raise HTTPException(422, f"kind must be one of {', '.join(I.FIELDS)}")
     content = await file.read(settings.max_upload_bytes + 1)
@@ -93,7 +96,7 @@ async def upload(
     except Exception as e:
         raise HTTPException(422, "Could not read the file. Check that it is a valid CSV or XLSX.") from e
 
-    digest = I.sha256(content)
+    digest, skey = storage.store_blob(actor.org_id, content, content_type=file.content_type or "application/octet-stream")
     warnings = []
     prior = _committed_duplicate(db, actor, pid, kind, digest)
     if prior:
@@ -107,7 +110,8 @@ async def upload(
         content_type=file.content_type or "",
         sha256=digest,
         size_bytes=len(content),
-        content=content,
+        storage_key=skey,
+        content=None,
         uploaded_by=actor.user_id,
     )
     db.add(sf)
@@ -183,10 +187,64 @@ def commit(
     return CommitOut(batch=batch_out(db, batch), warnings=result["warnings"])
 
 
+def commit_batch_in_db(db: Session, actor: Actor, batch: M.ImportBatch, body: CommitIn) -> ImportOut:
+    """Commit an uploaded ImportBatch atomically (shared by sync endpoint and async worker)."""
+    if batch.status == "committed":
+        raise HTTPException(409, "This import was already committed.")
+    sf = db.get(M.SourceFile, batch.source_file_id)
+    if not body.allow_duplicate_file and _committed_duplicate(db, actor, batch.property_id, batch.kind, sf.sha256):
+        raise HTTPException(
+            409,
+            "An identical file was already committed for this property. "
+            "Confirm to import it again; every row would be duplicated.",
+        )
+    result = _plan(db, actor, batch, body)
+    batch.status = "committed"
+    batch.column_map = body.column_map
+    batch.accepted_count = result["accepted"]
+    batch.rejected_rows = result["rejected"]
+    log(db, actor, "commit", batch, after={"accepted": result["accepted"], "rejected": len(result["rejected"])})
+    db.commit()
+    return batch_out(db, batch)
+
+
+@router.post("/imports/{bid}/commit-async", status_code=202)
+def commit_async(
+    bid: uuid.UUID,
+    body: CommitIn,
+    background: BackgroundTasks,
+    actor: Actor = Depends(require_importer),
+    db: Session = Depends(get_session),
+    idem: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    """Enqueue an import commit on the background worker queue (for large spreadsheets)."""
+    batch = get_owned(db, M.ImportBatch, bid, actor)
+    if batch.status == "committed":
+        raise HTTPException(409, "This import was already committed.")
+    key = idempotency_key(idem) or f"import-commit:{batch.id}"
+    job, created = job_svc.enqueue_job(
+        db,
+        org_id=actor.org_id,
+        job_type="import_commit",
+        payload={
+            "batch_id": str(batch.id),
+            "column_map": body.column_map,
+            "allow_duplicate_file": body.allow_duplicate_file,
+        },
+        idempotency_key=key,
+        created_by=actor.user_id,
+    )
+    db.commit()
+    if created and settings.run_jobs_inline:
+        background.add_task(job_svc.run_job_inline, SessionLocal, job.id)
+    return {"job_id": str(job.id), "status": job.status, "job_type": job.job_type, "batch_id": str(batch.id)}
+
+
 def _plan(db, actor, batch: M.ImportBatch, body: CommitIn) -> dict:
     """Validate rows and stage inserts in the current transaction. Caller commits or rolls back."""
     sf = db.get(M.SourceFile, batch.source_file_id)
-    df = I.read_table(I.sniff_kind(sf.filename, sf.content), sf.content)
+    raw = storage.read_source_file(sf)
+    df = I.read_table(I.sniff_kind(sf.filename, raw), raw)
     try:
         rows = list(I.validate_rows(batch.kind, df, body.column_map))
     except I.ImportError_ as e:
