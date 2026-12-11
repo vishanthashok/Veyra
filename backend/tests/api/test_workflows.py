@@ -266,7 +266,7 @@ def test_idempotent_run_creation(client):
     assert len(client.get(f"{API}/workflow-runs", params={"workflow_id": wf["id"]}).json()) == 1
 
 
-def test_preclose_readiness_with_approval_gate(client):
+def test_preclose_readiness_with_approval_gate(client, reviewer_client):
     out = seed(client, DATA, *client.creds)
     pid = out["property_id"]
     wf = _create(client, "cam_preclose_readiness", "Pre-close", pid)
@@ -290,10 +290,19 @@ def test_preclose_readiness_with_approval_gate(client):
     lease = _step(run, "lease")
     assert any(i["code"] == "MISSING_LEASE_RULE" for i in lease["issues"])
 
-    # A note is required, then approval resumes the run to completion.
+    # A note is required; self-approval is refused (four-eyes); a second reviewer approves to resume.
     aid = gate["approval"]["id"]
-    assert client.post(f"{API}/workflow-approvals/{aid}", json={"decision": "approve", "note": ""}).status_code == 422
-    r = client.post(
+    assert (
+        reviewer_client.post(f"{API}/workflow-approvals/{aid}", json={"decision": "approve", "note": ""}).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"{API}/workflow-approvals/{aid}", json={"decision": "approve", "note": "Self-approval must be blocked"}
+        ).status_code
+        == 403
+    )
+    r = reviewer_client.post(
         f"{API}/workflow-approvals/{aid}", json={"decision": "approve", "note": "Reviewed exceptions with owner"}
     )
     assert r.status_code == 200
@@ -305,7 +314,9 @@ def test_preclose_readiness_with_approval_gate(client):
     assert report["row_count"] > 0
     # Deciding twice is refused.
     assert (
-        client.post(f"{API}/workflow-approvals/{aid}", json={"decision": "reject", "note": "too late"}).status_code
+        reviewer_client.post(
+            f"{API}/workflow-approvals/{aid}", json={"decision": "reject", "note": "too late"}
+        ).status_code
         == 409
     )
 

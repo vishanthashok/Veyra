@@ -21,16 +21,137 @@ class ORM(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+RoleLiteral = Literal["owner", "admin", "preparer", "reviewer", "viewer"]
+ApiKeyRoleLiteral = Literal["viewer", "preparer", "reviewer"]
+ApiKeyScopeLiteral = Literal["read", "write", "imports", "workflows", "reviews"]
+
+
 class LoginIn(BaseModel):
     email: str
     password: str
+    totp_code: str | None = None
+    recovery_code: str | None = None
 
 
 class MeOut(BaseModel):
-    user_id: uuid.UUID
+    user_id: uuid.UUID | None
     org_id: uuid.UUID
     email: str
     name: str
+    role: str = "owner"
+    mfa_enabled: bool = False
+    mfa_required: bool = False
+
+
+class MfaChallengeIn(BaseModel):
+    mfa_token: str
+    totp_code: str | None = None
+    recovery_code: str | None = None
+
+
+class MfaSetupOut(BaseModel):
+    secret: str
+    otpauth_uri: str
+
+
+class MfaVerifyIn(BaseModel):
+    code: str = Field(min_length=6, max_length=16)
+
+
+class MfaVerifyOut(BaseModel):
+    mfa_enabled: bool
+    recovery_codes: list[str]
+
+
+class MfaDisableIn(BaseModel):
+    password: str
+    code: str = Field(min_length=6, max_length=32)
+
+
+class PasswordChangeIn(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=1, max_length=128)
+
+
+class PasswordResetRequestIn(BaseModel):
+    email: str
+
+
+class PasswordResetConfirmIn(BaseModel):
+    token: str = Field(min_length=10, max_length=1000)
+    new_password: str = Field(min_length=1, max_length=128)
+
+
+class SessionOut(BaseModel):
+    id: uuid.UUID
+    ip_address: str
+    user_agent: str
+    created_at: datetime
+    last_seen_at: datetime
+    expires_at: datetime
+    is_current: bool
+
+
+class UserOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    email: str
+    role: str
+    is_active: bool
+    mfa_enabled: bool
+    last_login_at: datetime | None = None
+
+
+class UserRoleUpdateIn(BaseModel):
+    role: RoleLiteral
+
+
+class InvitationCreateIn(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    role: RoleLiteral = "preparer"
+
+
+class InvitationOut(BaseModel):
+    id: uuid.UUID
+    email: str
+    role: str
+    expires_at: datetime
+    accepted_at: datetime | None = None
+    revoked_at: datetime | None = None
+    created_at: datetime
+
+
+class InvitationCreatedOut(InvitationOut):
+    invite_token: str
+
+
+class InvitationAcceptIn(BaseModel):
+    token: str = Field(min_length=10, max_length=500)
+    name: str = Field(min_length=1, max_length=200)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class ApiKeyCreateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    role: ApiKeyRoleLiteral = "viewer"
+    scopes: list[ApiKeyScopeLiteral] = Field(default_factory=lambda: ["read"], min_length=1)
+    expires_in_days: int | None = Field(default=None, ge=1, le=365)
+
+
+class ApiKeyOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    key_prefix: str
+    role: str
+    scopes: list[str]
+    expires_at: datetime | None = None
+    last_used_at: datetime | None = None
+    revoked_at: datetime | None = None
+    created_at: datetime
+
+
+class ApiKeyCreatedOut(ApiKeyOut):
+    key: str
 
 
 class PropertyIn(BaseModel):

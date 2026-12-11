@@ -5,7 +5,7 @@ from sqlalchemy import text
 from .config import settings
 from .core import errors, middleware
 from .db import engine
-from .routers import audits, core, imports, mappings, rules, workflows
+from .routers import audits, core, identity, imports, mappings, rules, workflows
 
 settings.validate_for_runtime()
 middleware.configure_logging(settings.log_level)
@@ -18,7 +18,7 @@ app.add_middleware(
     allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Content-Type", "Idempotency-Key", "X-Request-ID"],
+    allow_headers=["Content-Type", "Idempotency-Key", "X-Request-ID", "Authorization", "X-API-Key"],
 )
 middleware.install(app)
 errors.install(app)
@@ -36,5 +36,5 @@ def health():
     return {"status": "ok" if db == "ok" else "degraded", "database": db, "version": app.version}
 
 
-for r in (core.router, imports.router, mappings.router, rules.router, audits.router, workflows.router):
+for r in (core.router, identity.router, imports.router, mappings.router, rules.router, audits.router, workflows.router):
     app.include_router(r, prefix="/api/v1")

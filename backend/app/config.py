@@ -25,6 +25,27 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     log_level: str = "INFO"
 
+    # Stage 1: Identity & Access
+    enforce_mfa_for_admins: bool | None = None
+    account_lockout_attempts: int = 5
+    account_lockout_minutes: int = 15
+    password_reset_ttl_minutes: int = 30
+    invitation_ttl_days: int = 7
+    app_base_url: str = "http://localhost:3000"
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = ""
+
+    @property
+    def mfa_enforced_for_admins(self) -> bool:
+        if self.enforce_mfa_for_admins is not None:
+            return self.enforce_mfa_for_admins
+        return self.env == "production"
+
+    @property
+    def google_oidc_enabled(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret and self.google_redirect_uri)
+
     @field_validator("database_url")
     @classmethod
     def _use_psycopg_driver(cls, v: str) -> str:

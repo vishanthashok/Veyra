@@ -181,16 +181,19 @@ def test_mapping_rules(client):
     assert ok.status_code == 200 and ok.json()["reviewer"]
 
 
-def test_approved_rule_is_locked(client):
+def test_approved_rule_is_locked(client, reviewer_client):
     pid = _prop(client)
     body = {"ref": "LR-1", "pools": [{"pool": "CAM", "method": "pro_rata", "denominator_sqft": "10000"}]}
     r = client.post(f"/api/v1/properties/{pid}/lease-rules", json=body).json()
     assert r["status"] == "draft"
+    # Preparer cannot self-approve (four-eyes); a second reviewer approves.
+    assert client.post(f"/api/v1/lease-rules/{r['id']}/approve", json={"note": "self"}).status_code == 403
     assert (
-        client.post(f"/api/v1/lease-rules/{r['id']}/approve", json={"note": "checked"}).json()["status"] == "approved"
+        reviewer_client.post(f"/api/v1/lease-rules/{r['id']}/approve", json={"note": "checked"}).json()["status"]
+        == "approved"
     )
     assert client.put(f"/api/v1/lease-rules/{r['id']}", json=body).status_code == 409
-    client.post(f"/api/v1/lease-rules/{r['id']}/unapprove", json={"note": "fix denominator"})
+    reviewer_client.post(f"/api/v1/lease-rules/{r['id']}/unapprove", json={"note": "fix denominator"})
     assert client.put(f"/api/v1/lease-rules/{r['id']}", json=body).status_code == 200
 
 

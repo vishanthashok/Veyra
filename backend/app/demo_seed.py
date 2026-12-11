@@ -24,32 +24,68 @@ from .models import Organization, Property, User
 REPO = Path(__file__).resolve().parents[2]
 DATA = REPO / "demo" / "data"
 DEMO_EMAIL = "demo@veyra.local"
+DEMO_PREPARER_EMAIL = "preparer@veyra.local"
 DEMO_PASSWORD = os.environ.get("VEYRA_DEMO_PASSWORD", "veyra-demo-2026")
 PROPERTY_NAME = "Mesquite Crossing (Synthetic)"
 
 
-def ensure_demo_user(email=DEMO_EMAIL, password=DEMO_PASSWORD, org_name="Demo Org (Synthetic)"):
+def ensure_demo_user(
+    email=DEMO_EMAIL,
+    password=DEMO_PASSWORD,
+    org_name="Demo Org (Synthetic)",
+    role="owner",
+    org_id=None,
+    name="Demo Reviewer",
+):
     with SessionLocal() as db:
         user = db.scalar(select(User).where(User.email == email))
         if user is None:
-            org = Organization(name=org_name)
-            db.add(org)
-            db.flush()
+            if org_id is None:
+                org = Organization(name=org_name)
+                db.add(org)
+                db.flush()
+                org_id = org.id
             user = User(
-                organization_id=org.id, email=email, name="Demo Reviewer", password_hash=hash_password(password)
+                organization_id=org_id,
+                email=email,
+                name=name,
+                password_hash=hash_password(password),
+                role=role,
             )
             db.add(user)
             db.commit()
         return user.id, user.organization_id
 
 
+def ensure_org_preparer(owner_email: str, password: str) -> str:
+    """Ensure a second user (preparer) exists in owner_email's org so four-eyes approval holds."""
+    with SessionLocal() as db:
+        owner = db.scalar(select(User).where(User.email == owner_email))
+        if owner is None:
+            raise RuntimeError(f"Owner {owner_email} not found")
+        prep_email = DEMO_PREPARER_EMAIL if owner_email == DEMO_EMAIL else f"preparer+{owner.organization_id.hex[:8]}@test.local"
+        prep = db.scalar(select(User).where(User.email == prep_email))
+        if prep is None:
+            prep = User(
+                organization_id=owner.organization_id,
+                email=prep_email,
+                name="Demo Preparer",
+                password_hash=hash_password(password),
+                role="preparer",
+            )
+            db.add(prep)
+            db.commit()
+        return prep_email
+
+
 def sync_demo_password(email=DEMO_EMAIL, password=DEMO_PASSWORD) -> None:
     """Make the stored demo password match VEYRA_DEMO_PASSWORD, so changing the config var works."""
     with SessionLocal() as db:
-        user = db.scalar(select(User).where(User.email == email))
-        if user is not None:
-            user.password_hash = hash_password(password)
-            db.commit()
+        for target_email in (email, DEMO_PREPARER_EMAIL):
+            user = db.scalar(select(User).where(User.email == target_email))
+            if user is not None:
+                user.password_hash = hash_password(password)
+        db.commit()
 
 
 def demo_property_exists(email=DEMO_EMAIL) -> bool:
@@ -86,7 +122,8 @@ def seed(client, data_dir: Path = DATA, email=DEMO_EMAIL, password=DEMO_PASSWORD
     sys.path.insert(0, str(REPO / "demo"))
     import generate
 
-    _ok(client.post("/api/v1/auth/login", json={"email": email, "password": password}))
+    prep_email = ensure_org_preparer(email, password)
+    _ok(client.post("/api/v1/auth/login", json={"email": prep_email, "password": password}))
     prop = _ok(
         client.post(
             "/api/v1/properties",
@@ -137,6 +174,8 @@ def seed(client, data_dir: Path = DATA, email=DEMO_EMAIL, password=DEMO_PASSWORD
     bills = _upload(client, pid, "billings", data_dir / "mesquite_crossing_billings_2026_synthetic.csv")
     rules = _upload(client, pid, "lease_rules", data_dir / "mesquite_crossing_lease_rules_synthetic.csv")
 
+    # Switch to the reviewer/owner account to review mappings, approve rules (four-eyes), and run audit.
+    _ok(client.post("/api/v1/auth/login", json={"email": email, "password": password}))
     for acct, _name, cat, status, why in generate.MAPPINGS:
         _ok(
             client.put(
@@ -181,12 +220,14 @@ def main():
             print("VEYRA_DEMO_PASSWORD not set; skipping demo account.")
             return
         ensure_demo_user()
+        ensure_org_preparer(DEMO_EMAIL, DEMO_PASSWORD)
         sync_demo_password()
         if demo_property_exists():
             print(f"Demo account ready: {DEMO_EMAIL}. Demo property already present.")
             return
     else:
         ensure_demo_user()
+        ensure_org_preparer(DEMO_EMAIL, DEMO_PASSWORD)
 
     # Imported after the account exists, so a missing optional package cannot block sign-in.
     from fastapi.testclient import TestClient

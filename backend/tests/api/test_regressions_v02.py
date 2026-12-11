@@ -43,12 +43,12 @@ def _upload(client, pid, kind, name, content, **commit_kw):
     )
 
 
-def _rule(client, pid, tid, ref="LR-1", **extra):
+def _rule(client, pid, tid, ref="LR-1", approver=None, **extra):
     r = client.post(
         f"/api/v1/properties/{pid}/lease-rules",
         json={"ref": ref, "pools": [{"pool": "CAM", "method": "pro_rata", "denominator_sqft": "10000"}], **extra},
     ).json()
-    client.post(f"/api/v1/lease-rules/{r['id']}/approve", json={"note": "checked"})
+    (approver or client).post(f"/api/v1/lease-rules/{r['id']}/approve", json={"note": "checked"})
     t = client.get(f"/api/v1/properties/{pid}/tenants").json()
     me = next(x for x in t if x["id"] == tid)
     client.put(
@@ -129,14 +129,14 @@ def test_admin_fee_on_pool_tenant_does_not_pay_is_unresolved(client):
 
 
 # F-05 -----------------------------------------------------------------------
-def test_blocking_error_cannot_be_marked_resolved_by_hand(client):
+def test_blocking_error_cannot_be_marked_resolved_by_hand(client, reviewer_client):
     pid, per, _ = _setup(client, [("NoRule", "100", "1000")])
     run = client.post(f"/api/v1/properties/{pid}/audit-runs", json={"period_id": per}).json()
     exc = client.get(f"/api/v1/audit-runs/{run['id']}/exceptions").json()
     err = next(e for e in exc if e["severity"] == "error")
-    r = client.patch(f"/api/v1/exceptions/{err['id']}", json={"status": "resolved", "note": "looks fine"})
+    r = reviewer_client.patch(f"/api/v1/exceptions/{err['id']}", json={"status": "resolved", "note": "looks fine"})
     assert r.status_code == 422
-    ok = client.patch(
+    ok = reviewer_client.patch(
         f"/api/v1/exceptions/{err['id']}", json={"status": "accepted", "note": "Tenant vacated, excluded by owner"}
     )
     assert ok.status_code == 200 and ok.json()["status"] == "accepted"
@@ -197,7 +197,7 @@ def test_errors_use_consistent_envelope_and_request_id(client):
     assert r.headers["X-Content-Type-Options"] == "nosniff"
 
 
-def test_repeat_audit_is_deterministic(client):
+def test_repeat_audit_is_deterministic(client, reviewer_client):
     pid, per, ids = _setup(client, [("A", "1", "3333"), ("B", "2", "3333"), ("C", "3", "3334")])
     _upload(client, pid, "gl", "gl.csv", b"Account,Date,Amount\n6100,2026-03-01,1000.01\n6100,2026-04-01,-12.34\n")
     client.put(
@@ -205,7 +205,7 @@ def test_repeat_audit_is_deterministic(client):
         json={"status": "recoverable", "category_code": "LAND", "explanation": "lease 6.1"},
     )
     for i, k in enumerate(ids):
-        _rule(client, pid, ids[k], ref=f"LR-{i}")
+        _rule(client, pid, ids[k], ref=f"LR-{i}", approver=reviewer_client)
     r1 = client.get(
         f"/api/v1/audit-runs/{client.post(f'/api/v1/properties/{pid}/audit-runs', json={'period_id': per}).json()['id']}"
     ).json()
