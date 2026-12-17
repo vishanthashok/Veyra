@@ -51,6 +51,7 @@ EXPECTED_MATRIX: dict[tuple[str, str], set[str]] = {
     ("POST", "/api/v1/properties/{pid}/imports"): {"owner", "admin", "preparer"},
     ("POST", "/api/v1/imports/{bid}/validate"): {"owner", "admin", "preparer"},
     ("POST", "/api/v1/imports/{bid}/commit"): {"owner", "admin", "preparer"},
+    ("POST", "/api/v1/imports/{bid}/commit-async"): {"owner", "admin", "preparer"},
     # Expense mappings & GL exclusions (reviewer+)
     ("POST", "/api/v1/gl-transactions/{tid}/exclude"): {"owner", "admin", "reviewer"},
     ("POST", "/api/v1/gl-transactions/{tid}/include"): {"owner", "admin", "reviewer"},
@@ -64,6 +65,7 @@ EXPECTED_MATRIX: dict[tuple[str, str], set[str]] = {
     # Audits & exceptions
     ("POST", "/api/v1/properties/{pid}/audit-runs"): {"owner", "admin", "preparer", "reviewer"},
     ("POST", "/api/v1/audit-runs/{rid}/verify"): {"owner", "admin", "preparer", "reviewer"},
+    ("POST", "/api/v1/audit-runs/{rid}/reports/{kind}/jobs"): {"owner", "admin", "preparer", "reviewer", "viewer"},
     ("PUT", "/api/v1/exceptions/{eid}/assignee"): {"owner", "admin", "preparer", "reviewer"},
     # PATCH /exceptions/{eid} with status=accepted is reviewer-only (tested explicitly below)
     ("PATCH", "/api/v1/exceptions/{eid}"): {"owner", "admin", "reviewer"},
@@ -76,6 +78,10 @@ EXPECTED_MATRIX: dict[tuple[str, str], set[str]] = {
     ("POST", "/api/v1/workflow-runs/{rid}/cancel"): {"owner", "admin", "preparer"},
     ("POST", "/api/v1/workflow-runs/{rid}/retry"): {"owner", "admin", "preparer"},
     ("POST", "/api/v1/workflow-approvals/{aid}"): {"owner", "admin", "reviewer"},
+    # Background jobs & retention (Stage 2)
+    ("POST", "/api/v1/jobs/{jid}/retry"): {"owner", "admin", "preparer"},
+    ("PATCH", "/api/v1/organization/retention"): {"owner", "admin"},
+    ("POST", "/api/v1/organization/retention/purge"): {"owner", "admin"},
     # User management & API keys (owner/admin only)
     ("POST", "/api/v1/users/invitations"): {"owner", "admin"},
     ("DELETE", "/api/v1/users/invitations/{iid}"): {"owner", "admin"},
@@ -289,6 +295,16 @@ def _call_route(c: TestClient, method: str, path: str, fx: dict[str, str], targe
         return c.post(f"/api/v1/imports/{fx['bid']}/validate", json={"column_map": {}})
     if p == "/api/v1/imports/{bid}/commit":
         return c.post(f"/api/v1/imports/{fx['bid']}/commit", json={"column_map": {}})
+    if p == "/api/v1/imports/{bid}/commit-async":
+        return c.post(f"/api/v1/imports/{fx['bid']}/commit-async", json={"column_map": {}})
+    if p == "/api/v1/audit-runs/{rid}/reports/{kind}/jobs":
+        return c.post(f"/api/v1/audit-runs/{fx['audit_run_id']}/reports/readiness/jobs")
+    if p == "/api/v1/jobs/{jid}/retry":
+        return c.post(f"/api/v1/jobs/{uuid.uuid4()}/retry")
+    if p == "/api/v1/organization/retention":
+        return c.patch("/api/v1/organization/retention", json={"retention_days": 365})
+    if p == "/api/v1/organization/retention/purge":
+        return c.post("/api/v1/organization/retention/purge")
     if p == "/api/v1/gl-transactions/{tid}/exclude":
         return c.post(f"/api/v1/gl-transactions/{fx['txn_id']}/exclude", json={"note": "review"})
     if p == "/api/v1/gl-transactions/{tid}/include":

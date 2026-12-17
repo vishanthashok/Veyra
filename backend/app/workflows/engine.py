@@ -22,10 +22,11 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from .. import models as M
+from ..services import storage
 from . import graph
 from .nodes import REGISTRY, Context, NodeResult
 from .table import NodeError, Table
@@ -99,38 +100,55 @@ def create_run(
 
 
 def execute(session_factory: Any, run_id: uuid.UUID) -> None:
-    """Run (or resume) a queued run to completion, failure, cancellation or the next approval gate."""
+    """Run (or resume) a queued run to completion, failure, cancellation or the next approval gate.
+
+    Holds a Postgres session advisory lock on a dedicated connection for the duration of the run
+    so a lease-expired retry can never overlap with a still-running worker attempt.
+    """
+    lock_id = int.from_bytes(run_id.bytes[:8], "big", signed=True)
     with session_factory() as db:
-        claimed = db.execute(
-            update(M.WorkflowRun)
-            .where(M.WorkflowRun.id == run_id, M.WorkflowRun.status == "queued")
-            .values(status="running", started_at=M.WorkflowRun.started_at)
-            .returning(M.WorkflowRun.id)
-        ).first()
-        db.commit()
-        if not claimed:
-            return  # already running, finished, or waiting
-        run = db.get(M.WorkflowRun, run_id)
-        assert run is not None
-        if run.started_at is None:
-            run.started_at = _now()
-            db.commit()
-        try:
-            _execute(db, run)
-        except Exception:
-            logger.exception("workflow run crashed", extra={"run_id": str(run_id)})
-            db.rollback()
-            run = db.get(M.WorkflowRun, run_id)
-            if run is not None and run.status not in TERMINAL:
-                run.status = "failed"
-                run.error = (
-                    "The run stopped unexpectedly. Retry it; if it fails again, contact support with the run ID."
-                )
-                run.finished_at = _now()
-                for s in db.scalars(select(M.WorkflowStepRun).where(M.WorkflowStepRun.run_id == run_id)):
-                    if s.status in ("pending", "running"):
-                        s.status = "skipped" if s.status == "pending" else "failed"
+        bind = db.get_bind()
+        with bind.connect() as lock_conn:
+            acquired = bool(
+                lock_conn.execute(text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": lock_id}).scalar()
+            )
+            if not acquired:
+                raise RuntimeError(f"WorkflowRun {run_id} is still actively locked by another worker.")
+            try:
+                claimed = db.execute(
+                    update(M.WorkflowRun)
+                    .where(M.WorkflowRun.id == run_id, M.WorkflowRun.status == "queued")
+                    .values(status="running", started_at=M.WorkflowRun.started_at)
+                    .returning(M.WorkflowRun.id)
+                ).first()
                 db.commit()
+                if not claimed:
+                    return  # already running, finished, or waiting
+                run = db.get(M.WorkflowRun, run_id)
+                assert run is not None
+                if run.started_at is None:
+                    run.started_at = _now()
+                    db.commit()
+                try:
+                    _execute(db, run)
+                except Exception:
+                    logger.exception("workflow run crashed", extra={"run_id": str(run_id)})
+                    db.rollback()
+                    run = db.get(M.WorkflowRun, run_id)
+                    if run is not None and run.status not in TERMINAL:
+                        run.status = "failed"
+                        run.error = (
+                            "The run stopped unexpectedly. Retry it; if it fails again, "
+                            "contact support with the run ID."
+                        )
+                        run.finished_at = _now()
+                        for s in db.scalars(select(M.WorkflowStepRun).where(M.WorkflowStepRun.run_id == run_id)):
+                            if s.status in ("pending", "running"):
+                                s.status = "skipped" if s.status == "pending" else "failed"
+                        db.commit()
+            finally:
+                lock_conn.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id})
+                lock_conn.commit()
 
 
 def _load_output(db: Session, step: M.WorkflowStepRun, port: str) -> Table:
@@ -143,7 +161,7 @@ def _load_output(db: Session, step: M.WorkflowStepRun, port: str) -> Table:
     )
     if art is None:
         raise NodeError(f"Output {port!r} of {step.label!r} is not available.")
-    return Table.from_json_bytes(art.content)
+    return Table.from_json_bytes(storage.read_artifact(art))
 
 
 def _execute(db: Session, run: M.WorkflowRun) -> None:
@@ -281,34 +299,35 @@ def _execute(db: Session, run: M.WorkflowRun) -> None:
         step.logs = logs + result.logs
         step.issues = [{**i, "step": node["label"], "node": key} for i in result.issues]
         step.outputs = {port: t.preview() for port, t in result.outputs.items()}
+        pending_blobs: list[tuple[str, str, str, bytes, str, str]] = []
         for port, t in result.outputs.items():
             cache[(key, port)] = t
             data = t.to_json_bytes()
-            db.add(
-                M.WorkflowArtifact(
-                    organization_id=run.organization_id,
-                    run_id=run.id,
-                    step_run_id=step.id,
-                    kind="step_data",
-                    name=port,
-                    content_type="application/json+gzip",
-                    size_bytes=len(data),
-                    sha256=_sha(data),
-                    content=data,
-                )
-            )
+            digest = storage.compute_sha256(data)
+            skey = storage.object_key(run.organization_id, digest)
+            pending_blobs.append(("step_data", port, "application/json+gzip", data, digest, skey))
         for a in result.artifacts:
+            digest = storage.compute_sha256(a.content)
+            skey = storage.object_key(run.organization_id, digest)
+            pending_blobs.append(("output", a.name, a.content_type, a.content, digest, skey))
+        # Acquire storage-key advisory locks in deterministic sorted order to prevent deadlocks
+        # when concurrent runs persist identical blobs in opposite orders.
+        for skey in sorted({item[5] for item in pending_blobs}):
+            storage.lock_storage_key(db, skey)
+        for kind, name, content_type, data, digest, skey in pending_blobs:
+            storage.store_blob(run.organization_id, data, content_type=content_type)
             db.add(
                 M.WorkflowArtifact(
                     organization_id=run.organization_id,
                     run_id=run.id,
                     step_run_id=step.id,
-                    kind="output",
-                    name=a.name,
-                    content_type=a.content_type,
-                    size_bytes=len(a.content),
-                    sha256=_sha(a.content),
-                    content=a.content,
+                    kind=kind,
+                    name=name,
+                    content_type=content_type,
+                    size_bytes=len(data),
+                    sha256=digest,
+                    storage_key=skey,
+                    content=None,
                 )
             )
         step.status = "completed"

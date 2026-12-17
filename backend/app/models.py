@@ -48,6 +48,7 @@ class OrgOwned(Timestamps):
 class Organization(Timestamps, Base):
     __tablename__ = "organizations"
     name: Mapped[str] = mapped_column(String(200))
+    retention_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class User(OrgOwned, Base):
@@ -215,14 +216,16 @@ class ExpenseCategory(OrgOwned, Base):
 
 
 class SourceFile(OrgOwned, Base):
-    """Original uploaded bytes. Immutable. Never overwritten."""
+    """Original uploaded bytes. Immutable. Stored in object storage (content kept nullable for legacy backfill)."""
 
     __tablename__ = "source_files"
     filename: Mapped[str] = mapped_column(String(300))
     content_type: Mapped[str] = mapped_column(String(100))
     sha256: Mapped[str] = mapped_column(String(64), index=True)
     size_bytes: Mapped[int] = mapped_column(Integer)
-    content: Mapped[bytes] = mapped_column(LargeBinary)
+    storage_key: Mapped[str | None] = mapped_column(String(500), nullable=True, index=True)
+    content: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     uploaded_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
 
 
@@ -464,7 +467,9 @@ class WorkflowArtifact(OrgOwned, Base):
     content_type: Mapped[str] = mapped_column(String(100))
     size_bytes: Mapped[int] = mapped_column(Integer)
     sha256: Mapped[str] = mapped_column(String(64))
-    content: Mapped[bytes] = mapped_column(LargeBinary)
+    storage_key: Mapped[str | None] = mapped_column(String(500), nullable=True, index=True)
+    content: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class WorkflowApproval(OrgOwned, Base):
@@ -488,3 +493,32 @@ class WorkflowTemplate(Timestamps, Base):
     category: Mapped[str] = mapped_column(String(50))
     version: Mapped[int] = mapped_column(Integer, default=1)
     definition: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class BackgroundJob(OrgOwned, Base):
+    """Postgres-backed durable job queue claimed with SELECT ... FOR UPDATE SKIP LOCKED."""
+
+    __tablename__ = "background_jobs"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "idempotency_key", name="uq_background_jobs_org_idem"),
+        Index("ix_background_jobs_queue", "status", "next_run_at", "created_at"),
+        Index("ix_background_jobs_lease", "status", "lease_expires_at"),
+    )
+    # workflow_run | import_commit | report_generate | retention_purge
+    job_type: Mapped[str] = mapped_column(String(50), index=True)
+    # queued | running | completed | failed | dead_letter
+    status: Mapped[str] = mapped_column(String(20), default="queued", server_default="queued")
+    idempotency_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict, server_default=text("'{}'::json"))
+    result: Mapped[dict] = mapped_column(JSON, default=dict, server_default=text("'{}'::json"))
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    max_attempts: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
+    next_run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    worker_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    dead_lettered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, default="", server_default="")
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)

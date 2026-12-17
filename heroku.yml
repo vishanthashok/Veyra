@@ -1,8 +1,12 @@
-# Heroku container build. See docs/DEPLOY_HEROKU.md.
+# Heroku container build with separate web and worker process types. See docs/DEPLOY_HEROKU.md.
 build:
   docker:
     web: Dockerfile
+    worker: Dockerfile
 release:
   image: web
   command:
     - /app/release.sh
+run:
+  web: /app/start.sh
+  worker: /app/worker.sh

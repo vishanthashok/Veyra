@@ -2,7 +2,7 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -14,10 +14,12 @@ from ..auth import (
     require_audit_runner,
     require_read,
 )
-from ..db import get_session
+from ..config import settings
+from ..db import SessionLocal, get_session
 from ..schemas import AuditRunIn, ExceptionAssign, ExceptionPatch
 from ..scoping import get_owned, idempotency_key, log, scoped
 from ..services import audit as A
+from ..services import jobs as job_svc
 from ..services import reports as R
 
 router = APIRouter()
@@ -335,6 +337,38 @@ def download_report(
             "Content-Disposition": f'attachment; filename="{safe}_{kind}_{run.created_at:%Y%m%d}_PROVISIONAL.xlsx"'
         },
     )
+
+
+@router.post("/audit-runs/{rid}/reports/{kind}/jobs", status_code=202)
+def enqueue_report_job(
+    rid: uuid.UUID,
+    kind: str,
+    background: BackgroundTasks,
+    actor: Actor = Depends(require_read),
+    db: Session = Depends(get_session),
+    idem: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    """Generate an Excel report asynchronously on the worker and store it in object storage."""
+    run = get_owned(db, M.AuditRun, rid, actor)
+    if kind not in R.KINDS:
+        raise HTTPException(404, "Unknown report")
+    if not run.snapshot:
+        raise HTTPException(
+            409, "This run predates audit snapshots and cannot produce a faithful report. Re-run the audit."
+        )
+    key = idempotency_key(idem) or f"report:{run.id}:{kind}"
+    job, created = job_svc.enqueue_job(
+        db,
+        org_id=actor.org_id,
+        job_type="report_generate",
+        payload={"run_id": str(run.id), "kind": kind},
+        idempotency_key=key,
+        created_by=actor.user_id,
+    )
+    db.commit()
+    if created and settings.run_jobs_inline:
+        background.add_task(job_svc.run_job_inline, SessionLocal, job.id)
+    return {"job_id": str(job.id), "status": job.status, "job_type": job.job_type, "kind": kind}
 
 
 @router.get("/reports")

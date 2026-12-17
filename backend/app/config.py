@@ -41,6 +41,35 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     smtp_from: str = "no-reply@veyra.local"
     smtp_use_tls: bool = True
+    # Stage 2: Background jobs & worker
+    worker_inline: bool | None = None
+    worker_poll_interval_seconds: float = 1.0
+    worker_lease_seconds: int = 120
+    worker_sweep_interval_seconds: float = 30.0
+    worker_retention_interval_seconds: float = 3600.0
+    job_max_attempts: int = 5
+    job_backoff_base_seconds: int = 5
+    job_backoff_max_seconds: int = 300
+    # Stage 2: Object storage (S3-compatible or local)
+    storage_backend: str = "local"  # local | s3
+    storage_local_dir: str = ""
+    s3_bucket: str = ""
+    s3_region: str = "us-east-1"
+    s3_endpoint_url: str = ""
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_force_path_style: bool = False
+    signed_url_ttl_seconds: int = 300
+
+    @property
+    def run_jobs_inline(self) -> bool:
+        if self.worker_inline is not None:
+            return self.worker_inline
+        # Separate web/worker dynos require shared object storage (S3-compatible).
+        # Fall back to inline execution in production if local disk storage is still active.
+        if self.env != "production":
+            return True
+        return self.storage_backend.lower() != "s3" and not self.s3_bucket
 
     @property
     def mfa_enforced_for_admins(self) -> bool:
